@@ -1,4 +1,4 @@
-from agent import Agent
+from agents import Agent
 import gym
 
 class Experiment:
@@ -24,7 +24,7 @@ class Experiment:
         total_steps = 0
 
         self.render_environment(render)
-        for step in range(max_steps):
+        for step in range(int(max_steps)):
             action = agent.pick_action(current_state, exploration_factor)
             new_state, reward, done, info = self.env.step(action)
             self.render_environment(render)

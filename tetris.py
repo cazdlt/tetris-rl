@@ -2,23 +2,32 @@ import gym
 from gym_tetris import actions
 from nes_py.wrappers import JoypadSpace
 
-env = gym.make("TetrisA-v3", level=18)
-env = JoypadSpace(env, actions.SIMPLE_MOVEMENT)
+from agents import DeepQAgent
+from experiment import Experiment
 
-done = False
-obs = env.reset()
-for step in range(10000):
 
-    if done:
-        print("Done")
-        break
+def main():
 
-    action = env.action_space.sample()
-    state, reward, done, info = env.step(action)
+    TOTAL_EPISODES = 5
+    MAX_STEPS = 1e6
 
-    env.render()
+    # 1. Load Environment and Q-table structure
+    env = gym.make("TetrisA-v3", level=18)
+    env = JoypadSpace(env, actions.SIMPLE_MOVEMENT)
+    experiment = Experiment(env)
+    agent = DeepQAgent(env)
+    results = experiment.train(agent, TOTAL_EPISODES, MAX_STEPS, render=True)
 
-print("Finished")
-env.close()
+    print(results)
+
+    print("solving test episode")
+    result = experiment.solve_episode(agent, MAX_STEPS, render=True)
+    print("result", result)
+
+    env.close()
+
+
+if __name__ == "__main__":
+    main()
 
 
