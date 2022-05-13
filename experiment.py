@@ -2,8 +2,9 @@ from agents import Agent
 import gym
 
 class Experiment:
-    def __init__(self, env: gym.Env):
+    def __init__(self, env: gym.Env, sum_rewards=True):
         self.env = env
+        self.sum_rewards=sum_rewards
 
     def render_environment(self, do_render: bool):
         if do_render:
@@ -39,7 +40,7 @@ class Experiment:
                 break
 
         return {
-            "reward": total_reward,
+            "reward": total_reward if self.sum_rewards else reward,
             "steps": total_steps,
         }
 

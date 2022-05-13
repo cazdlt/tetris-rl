@@ -4,6 +4,7 @@ from nes_py.wrappers import JoypadSpace
 
 from agents import DeepQAgent
 from experiment import Experiment
+from environments import TetrisEnv
 
 
 def main():
@@ -12,9 +13,9 @@ def main():
     MAX_STEPS = 1e6
 
     # 1. Load Environment and Q-table structure
-    env = gym.make("TetrisA-v3", level=18)
+    env = gym.make("TetrisA-v4", level=18)
     env = JoypadSpace(env, actions.SIMPLE_MOVEMENT)
-    experiment = Experiment(env)
+    experiment = Experiment(env, sum_rewards=False)
     agent = DeepQAgent(env)
     results = experiment.train(agent, TOTAL_EPISODES, MAX_STEPS, render=True)
 
