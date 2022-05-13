@@ -1,67 +1,52 @@
+import random
 import gym
 import numpy as np
 
-# 1. Load Environment and Q-table structure
-env = gym.make("FrozenLake8x8-v1", is_slippery=True)
-
-n_states = env.observation_space.n
-n_actions = env.action_space.n
-Q = np.zeros([n_states, n_actions])
+from agent import Agent
+from experiment import Experiment
 
 
-lr = 0.66  # learning rate
-gamma = 0.9  # discount factor
-TOTAL_EPISODES = 5000
-MAX_STEPS = 100
-rev_list = []  # rewards per episode calculate#
+class QAgent:
+    def __init__(self, env: gym.Env, learning_rate: float, discount_factor: float):
+        self.n_states = env.observation_space.n  # type: ignore
+        self.n_actions = env.action_space.n  # type: ignore
+        self.alpha = learning_rate
+        self.gamma = discount_factor
+        self.Q = np.zeros([self.n_states, self.n_actions])
 
-# 3. Q-learning Algorithm
+    def pick_action(self, current_state, exploration_factor=0):
+        p = random.uniform(0, 1)
+        if (p < exploration_factor) or np.sum(self.Q[current_state, :]) == 0:
+            action = random.randrange(self.n_actions)
+        else:
+            action = np.argmax(self.Q[current_state, :])
+        return int(action)
+
+    def update_policy(self, old_state, action, new_state, reward):
+        self.Q[old_state, action] = (1 - self.alpha) * self.Q[
+            old_state, action
+        ] + self.alpha * (reward + self.gamma * np.max(self.Q[new_state, :]))
 
 
-def pick_action(Q, eps):
-    action = np.argmax(Q[state, :] + np.random.randn(1, n_actions) * eps)
-    return int(action)
+def main():
+
+    LEARNING_RATE = 0.66  # learning rate
+    DISCOUNT_FACTOR = 0.9  # discount factor
+    TOTAL_EPISODES = 20000
+    MAX_STEPS = 100
+
+    # 1. Load Environment and Q-table structure
+    env = gym.make("FrozenLake8x8-v1", is_slippery=True)
+    experiment = Experiment(env)
+    agent = QAgent(env, LEARNING_RATE, DISCOUNT_FACTOR)
+    results=experiment.train(agent, TOTAL_EPISODES, MAX_STEPS, render=False)
+
+    print(results)
+
+    print("solving test episode")
+    result = experiment.solve_episode(agent, MAX_STEPS, render=True)
+    print("result", result)
 
 
-for episode in range(TOTAL_EPISODES):
-    
-    print("Current episode:", episode)
-
-    # Reset environment
-    state = env.reset()
-    total_reward = 0.0
-    
-    # The Q-Table learning algorithm
-    for step in range(MAX_STEPS):
-        # env.render()
-
-        exploration_factor = (1 - episode / TOTAL_EPISODES) ** 2
-        action = pick_action(Q, exploration_factor)
-
-        # Get new state & reward from environment
-        obs, reward, done, info = env.step(action)
-        # Update Q-Table with new knowledge
-        Q[state, action] = (1 - lr) * Q[state, action] + lr * (
-            reward + gamma * np.max(Q[obs, :])
-        )
-        total_reward += reward
-        state = obs
-        if done:
-            break
-
-    rev_list.append(total_reward)
-    # env.render()
-
-# Show solution
-print(rev_list)
-state = env.reset()
-env.render()
-for step in range(MAX_STEPS):
-    action = pick_action(Q, 0)
-    state, reward, done, info = env.step(action)
-    env.render()
-    if reward == 1:
-        print("Solved!")
-        break
-else:
-    print("Not solved")
+if __name__ == "__main__":
+    main()
