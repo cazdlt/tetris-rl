@@ -14,3 +14,7 @@ https://towardsdatascience.com/reinforcement-learning-with-openai-d445c2c687d2
 
 Métricas RL:
 https://neptune.ai/blog/reinforcement-learning-agents-training-debug
+
+Tetris AI:
+https://github.com/nuno-faria/tetris-ai
+https://www.youtube.com/watch?v=os4DcbpL0Nc

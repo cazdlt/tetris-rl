@@ -12,7 +12,6 @@ def main():
     TOTAL_EPISODES = 5
     MAX_STEPS = 1e6
 
-    # 1. Load Environment and Q-table structure
     env = gym.make("TetrisA-v4", level=18)
     env = JoypadSpace(env, actions.SIMPLE_MOVEMENT)
     experiment = Experiment(env, sum_rewards=False)

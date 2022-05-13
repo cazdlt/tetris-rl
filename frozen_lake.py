@@ -11,7 +11,6 @@ def main():
     TOTAL_EPISODES = 100
     MAX_STEPS = 100
 
-    # 1. Load Environment and Q-table structure
     env = gym.make("FrozenLake8x8-v1", is_slippery=True)
     experiment = Experiment(env)
     agent = QAgent(env, LEARNING_RATE, DISCOUNT_FACTOR)

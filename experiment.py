@@ -19,7 +19,6 @@ class Experiment:
         train=False,
         render=False,
     ):
-        # Show solution
         current_state = self.env.reset()
         total_reward = 0.0
         total_steps = 0
@@ -40,12 +39,12 @@ class Experiment:
                 break
 
         return {
-            "reward": total_reward if self.sum_rewards else reward,
+            "return": total_reward,
+            "last_reward": reward,
             "steps": total_steps,
         }
 
     def train(self, agent: Agent, total_episodes: int, max_steps: int, render=False):
-        # 3. Q-learning Algorithm
 
         results=[]
         for episode in range(total_episodes):
@@ -56,6 +55,6 @@ class Experiment:
                 agent, max_steps, exploration_factor, train=True, render=render
             )
             results.append(result)
-            print("Finished episode. Reward:", result["reward"])
+            print("Finished episode. Return:", result["return"])
 
         return results
