@@ -1,19 +1,15 @@
-import gym
-from gym_tetris import actions
-from nes_py.wrappers import JoypadSpace
-
-from agents import DeepQAgent
-from experiment import Experiment
-from environments import TetrisEnv
+from rl.agents import DeepQAgent
+from rl.experiment import Experiment
+from rl.environments import tetris
 
 
 def main():
 
     TOTAL_EPISODES = 5
     MAX_STEPS = 1e6
+    LEVEL = 18
 
-    env = gym.make("TetrisA-v4", level=18)
-    env = JoypadSpace(env, actions.SIMPLE_MOVEMENT)
+    env = tetris.make_env(level=LEVEL)
     experiment = Experiment(env, sum_rewards=False)
     agent = DeepQAgent(env)
     results = experiment.train(agent, TOTAL_EPISODES, MAX_STEPS, render=True)
@@ -29,5 +25,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-

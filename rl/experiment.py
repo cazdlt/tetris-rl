@@ -1,11 +1,12 @@
 import time
-from dataclasses import dataclass, field
+import random
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 import gym
 import numpy as np
 
-from agents import Agent
+from .agents import Agent
 
 SolveCondition = Callable[["EpisodeResults"], Optional[bool]]
 
@@ -20,12 +21,19 @@ class Experiment:
     ):
         self.name = name
         self.env = env
-        self.env.reset(seed=seed)
 
         if solve_condition is None:
             solve_condition = lambda r: None
-
         self.solve_condition: SolveCondition = solve_condition
+
+        self._reset_seeds(seed)
+
+    def _reset_seeds(self, seed):
+        self.env.reset(seed=seed)
+        self.env.action_space.seed(seed)
+        random.seed(seed)
+        np.random.seed(seed)
+        
 
     def render_environment(self, do_render: bool):
         if do_render:

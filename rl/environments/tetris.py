@@ -1,4 +1,6 @@
 from gym_tetris import TetrisEnv as BaseTetrisEnv
+from gym_tetris import actions
+from nes_py.wrappers import JoypadSpace
 import gym
 
 
@@ -32,3 +34,8 @@ gym.envs.registration.register(
     entry_point="environments:TetrisEnv",
     nondeterministic=True,
 )
+
+
+def make_env(level):
+    env = gym.make("TetrisA-v4", level=level)
+    env = JoypadSpace(env, actions.SIMPLE_MOVEMENT)
