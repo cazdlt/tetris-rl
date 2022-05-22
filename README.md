@@ -12,6 +12,9 @@ https://datacrystal.romhacking.net/wiki/Tetris_(NES):RAM_map
 Q Learning:
 https://towardsdatascience.com/reinforcement-learning-with-openai-d445c2c687d2
 
+Deep Q:
+https://github.com/mswang12/minDQN/blob/main/minDQN.py
+
 Métricas RL:
 https://neptune.ai/blog/reinforcement-learning-agents-training-debug
 
