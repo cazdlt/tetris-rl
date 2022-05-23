@@ -24,3 +24,7 @@ https://www.youtube.com/watch?v=os4DcbpL0Nc
 
 Cartpole Pytorch
 https://pytorch.org/tutorials/intermediate/reinforcement_q_learning.html
+
+Pytorch M1
+https://pytorch.org/blog/introducing-accelerated-pytorch-training-on-mac/
+https://pytorch.org/docs/master/notes/mps.html
