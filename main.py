@@ -1,11 +1,12 @@
 from rl.agents import QAgent
-from rl.environments import Environment, FrozenLake, Tetris, Taxi
+from rl.environments import Environment, FrozenLake, Tetris, Taxi, Cartpole
 from rl.experiment import Experiment
 
 environments: dict[str, Environment] = {
     "frozen_lake": FrozenLake,
     "tetris": Tetris,
     "taxi": Taxi,
+    "cartpole": Cartpole,
 }
 
 
@@ -16,7 +17,7 @@ def main():
     DISCOUNT_FACTOR = 0.9  # discount factor
 
     # Environment Params
-    ENVIRONMENT = "taxi"
+    ENVIRONMENT = "cartpole"
 
     # Frozen Lake
     IS_SLIPPERY = True
@@ -35,9 +36,10 @@ def main():
         "taxi": {},
         "frozen_lake": {"is_slippery": IS_SLIPPERY},
         "tetris": {"level": TETRIS_LEVEL},
+        "cartpole":{},
     }
     current_env = environments[ENVIRONMENT]
-    
+
     env = current_env.make_env(**env_args[ENVIRONMENT])
     experiment = Experiment(
         EXPERIMENT_NAME, env, seed=SEED, solve_condition=current_env.solve_condition
