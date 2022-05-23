@@ -1,10 +1,12 @@
-import time
 import random
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 import gym
+import matplotlib.pyplot as plt
 import numpy as np
+import seaborn as sns
 
 from .agents import Agent
 
@@ -16,15 +18,12 @@ class Experiment:
         self,
         name: str,
         env: gym.Env,
-        solve_condition: Optional[SolveCondition] = None,
-        seed = 42,
+        solve_condition: SolveCondition,
+        seed=42,
     ):
         self.name = name
         self.env = env
-
-        if solve_condition is None:
-            solve_condition = lambda r: None
-        self.solve_condition: SolveCondition = solve_condition
+        self.solve_condition = solve_condition
 
         self._reset_seeds(seed)
 
@@ -33,7 +32,6 @@ class Experiment:
         self.env.action_space.seed(seed)
         random.seed(seed)
         np.random.seed(seed)
-        
 
     def render_environment(self, do_render: bool):
         if do_render:
@@ -80,7 +78,7 @@ class Experiment:
 
         results: list[EpisodeResults] = []
         for episode in range(total_episodes):
-            verbose = episode % (1 * 10 ** round(np.log10(total_episodes) / 2)) == 0
+            verbose = episode % (1 * 10 ** round(np.log10(total_episodes / 10))) == 0
             if verbose:
                 print("\nCurrent episode:", episode)
             exploration_factor = (1 - episode / total_episodes) ** 0.5
@@ -91,7 +89,7 @@ class Experiment:
             if verbose:
                 print("Finished episode. Return:", result.total_reward)
 
-        return ExperimentResults(results)
+        return ExperimentResults(self, results)
 
     def test(
         self, agent: Agent, total_episodes: int, max_steps: int, render=False
@@ -100,7 +98,7 @@ class Experiment:
         for episode in range(total_episodes):
             result = self.solve_episode(agent, max_steps, render=render)
             results.append(result)
-        return ExperimentResults(results)
+        return ExperimentResults(self, results)
 
 
 @dataclass
@@ -112,34 +110,62 @@ class EpisodeResults:
 
 
 class ExperimentResults:
-    def __init__(self, results: list[EpisodeResults]) -> None:
+    def __init__(self, experiment: Experiment, results: list[EpisodeResults]) -> None:
+        self.experiment = experiment
         self.results = results
         self.total_episodes = len(results)
         self.solvable = self.results[0].solved is not None
+
+    def summary(self):
+        ret = f"Resultados del experimento {self.experiment.name}:\n"
+        ret += f"\tTotal de episodios: {self.total_episodes}\n"
+        ret += f"\tTiempo promedio: {self.average_elapsed_time}\n"
+        ret += f"\tRetorno promedio: {self.average_reward}\n"
+        ret += f"\tPasos promedio: {self.average_length}\n"
+        if self.solvable:
+            ret += f"\tSolve rate: {self.solve_rate:.1%}\n"
+
+        return ret
+
+    def plot_metric_evolution(self, metric: str, rolling_window: int):
+        """
+        metrics:
+            total_reward
+            length
+            elapsed_time
+            solved
+        """
+        returns = self._metric_results(metric)
+        averages = self._rolling_average(returns, rolling_window)
+        steps = range(len(averages))
+        sns.lineplot(x=steps, y=averages)
+        plt.show()
 
     def _rolling_average(self, arr: list, window: int):
         ret = np.cumsum(arr)
         ret[window:] = ret[window:] - ret[:-window]
         return ret[window - 1 :] / window
-    
-    def _attr_results(self, attr_name: str) -> list:
+
+    def _metric_results(self, attr_name: str) -> list:
         return [getattr(r, attr_name) for r in self.results]
 
-    def average_return(self):
-        return np.mean(self._attr_results("total_reward"))
+    def _metric_average(self, metric: str):
+        return np.mean(self._metric_results(metric))
 
+    @property
+    def average_reward(self):
+        return self._metric_average("total_reward")
+
+    @property
+    def average_elapsed_time(self):
+        return self._metric_average("elapsed_time")
+
+    @property
+    def average_length(self):
+        return self._metric_average("length")
+
+    @property
     def solve_rate(self):
         if not self.solvable:
             return None
-        return np.mean(self._attr_results("solved"))
-
-    def rolling_average_return(self, window=3):
-
-        returns = self._attr_results("total_reward")
-        return self._rolling_average(returns, window)
-
-    def rolling_solve_rate(self, window=3):
-        if not self.solvable:
-            return None
-        solves = self._attr_results("solved")
-        return self._rolling_average(solves, window)
+        return self._metric_average("solved")

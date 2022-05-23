@@ -1,11 +1,13 @@
+import gym
 from gym_tetris import TetrisEnv as BaseTetrisEnv
 from gym_tetris import actions
 from nes_py.wrappers import JoypadSpace
-import gym
+from rl.experiment import EpisodeResults
+
+from .environment import Environment
 
 
-class TetrisEnv(BaseTetrisEnv):
-
+class GymTetrisEnv(BaseTetrisEnv):
     def _get_reward(self):
         """Return the reward after a step occurs."""
         reward = 0
@@ -31,11 +33,18 @@ class TetrisEnv(BaseTetrisEnv):
 
 gym.envs.registration.register(
     id="TetrisA-v4",
-    entry_point="environments:TetrisEnv",
+    entry_point="environments:GymTetrisEnv",
     nondeterministic=True,
 )
 
 
-def make_env(level):
-    env = gym.make("TetrisA-v4", level=level)
-    env = JoypadSpace(env, actions.SIMPLE_MOVEMENT)
+class Tetris(Environment):
+    @staticmethod
+    def make_env(level=18):
+        env = gym.make("TetrisA-v4", level=level)
+        env = JoypadSpace(env, actions.SIMPLE_MOVEMENT)
+        return env
+
+    @staticmethod
+    def solve_condition(_: EpisodeResults):
+        return None

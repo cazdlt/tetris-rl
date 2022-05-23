@@ -1,14 +1,16 @@
-import gym
 import random
+
+import gym
 import numpy as np
-from .agent import find_dimension
+
+from .agent import Agent, find_dimension
 
 
-class QAgent:
+class QAgent(Agent):
     def __init__(self, env: gym.Env, learning_rate: float, discount_factor: float):
         self.n_states = find_dimension(env.observation_space)
         self.action_space = env.action_space
-        n_actions=find_dimension(self.action_space)
+        n_actions = find_dimension(self.action_space)
         self.alpha = learning_rate
         self.gamma = discount_factor
         self.Q = np.zeros([*self.n_states, *n_actions])

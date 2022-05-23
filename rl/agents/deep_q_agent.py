@@ -1,7 +1,9 @@
 import gym
 
+from .agent import Agent
 
-class DeepQAgent:
+
+class DeepQAgent(Agent):
     def __init__(self, env: gym.Env):
         self.action_space = env.action_space
 
