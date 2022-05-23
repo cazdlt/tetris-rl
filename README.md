@@ -1,7 +1,7 @@
 # Notas
 
 OpenAI Gym:
-https://gym.openai.com/docs/
+https://www.gymlibrary.ml
 
 Gym Tetris:
 https://github.com/Kautenja/gym-tetris
