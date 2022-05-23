@@ -7,7 +7,7 @@ from rl.experiment import EpisodeResults
 from .environment import Environment
 
 
-class GymTetrisEnv(BaseTetrisEnv):
+class TetrisGymEnv(BaseTetrisEnv):
     def _get_reward(self):
         """Return the reward after a step occurs."""
         reward = 0
@@ -33,7 +33,7 @@ class GymTetrisEnv(BaseTetrisEnv):
 
 gym.envs.registration.register(
     id="TetrisA-v4",
-    entry_point="environments:GymTetrisEnv",
+    entry_point="rl.environments.tetris:TetrisGymEnv",
     nondeterministic=True,
 )
 
