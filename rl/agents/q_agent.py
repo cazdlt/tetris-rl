@@ -13,6 +13,8 @@ class QAgent(Agent):
         n_actions = find_dimension(self.action_space)
         self.alpha = learning_rate
         self.gamma = discount_factor
+
+        # this only works for Discrete spaces, generalize?
         self.Q = np.zeros([*self.n_states, *n_actions])
 
     def pick_action(self, current_state, exploration_factor=0):
