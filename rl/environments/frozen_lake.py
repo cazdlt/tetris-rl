@@ -7,8 +7,8 @@ from .environment import Environment
 class FrozenLake(Environment):
     @staticmethod
     def solve_condition(result: EpisodeResults) -> bool:
-        return result.total_reward > 0
+        return result.last_reward > 0
 
     @staticmethod
     def make_env(is_slippery=False):
-        return gym.make("FrozenLake8x8-v1", is_slippery=is_slippery)
+        return gym.make("FrozenLake-v1", is_slippery=is_slippery, map_name="8x8")

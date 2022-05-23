@@ -1,10 +1,11 @@
 from rl.agents import QAgent
-from rl.environments import Environment, FrozenLake, Tetris
+from rl.environments import Environment, FrozenLake, Tetris, Taxi
 from rl.experiment import Experiment
 
 environments: dict[str, Environment] = {
     "frozen_lake": FrozenLake,
     "tetris": Tetris,
+    "taxi": Taxi,
 }
 
 
@@ -15,8 +16,13 @@ def main():
     DISCOUNT_FACTOR = 0.9  # discount factor
 
     # Environment Params
-    ENVIRONMENT = "frozen_lake"
+    ENVIRONMENT = "taxi"
+
+    # Frozen Lake
     IS_SLIPPERY = True
+    
+    # Tetris
+    TETRIS_LEVEL = 18
 
     # Experiment Params
     EXPERIMENT_NAME = "TableQ"
@@ -25,8 +31,14 @@ def main():
     MAX_STEPS = 250
     SEED = 42
 
+    env_args = {
+        "taxi": {},
+        "frozen_lake": {"is_slippery": IS_SLIPPERY},
+        "tetris": {"level": TETRIS_LEVEL},
+    }
     current_env = environments[ENVIRONMENT]
-    env = current_env.make_env(is_slippery=IS_SLIPPERY)
+    
+    env = current_env.make_env(**env_args[ENVIRONMENT])
     experiment = Experiment(
         EXPERIMENT_NAME, env, seed=SEED, solve_condition=current_env.solve_condition
     )
@@ -38,9 +50,12 @@ def main():
     window = int(TRAIN_TOTAL_EPISODES / 50)
     results.plot_metric_evolution("total_reward", rolling_window=window)
 
-    print("solving test episode")
+    print("testing")
     result = experiment.test(agent, TEST_TOTAL_EPISODES, MAX_STEPS, render=False)
     print(result.summary())
+
+    print("showing result")
+    experiment.solve_episode(agent, MAX_STEPS, render=True)
 
     env.close()
 
