@@ -65,6 +65,7 @@ class Experiment:
                 break
         end = time.time()
         results = EpisodeResults(
+            last_reward= reward,
             total_reward=total_reward,
             length=total_steps,
             elapsed_time=end - start,
@@ -103,6 +104,7 @@ class Experiment:
 
 @dataclass
 class EpisodeResults:
+    last_reward: float
     total_reward: float
     length: int
     elapsed_time: float
