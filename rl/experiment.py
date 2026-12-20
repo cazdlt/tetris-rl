@@ -3,7 +3,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-import gym
+import gymnasium as gym
 import matplotlib.pyplot as plt
 import numpy as np
 import seaborn as sns
@@ -45,16 +45,18 @@ class Experiment:
         train=False,
         render=False,
     ) -> "EpisodeResults":
-        current_state = self.env.reset()
+        current_state, _ = self.env.reset()
         total_reward = 0.0
         total_steps = 0
+        reward = 0.0
         start = time.time()
         self.render_environment(render)
         for step in range(max_steps):
             action = agent.pick_action(current_state, exploration_factor)
-            new_state, reward, done, info = self.env.step(action)
+            new_state, reward, terminated, truncated, info = self.env.step(action)
+            done = terminated or truncated
             self.render_environment(render)
-            total_reward += reward
+            total_reward += float(reward)
             total_steps += 1
 
             if train:

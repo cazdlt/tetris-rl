@@ -1,4 +1,4 @@
-import gym
+import gymnasium as gym
 
 from ..experiment import EpisodeResults
 from .environment import Environment

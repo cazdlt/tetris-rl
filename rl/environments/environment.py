@@ -1,6 +1,6 @@
 from typing import Optional, Protocol
 
-import gym
+import gymnasium as gym
 
 from ..experiment import EpisodeResults
 

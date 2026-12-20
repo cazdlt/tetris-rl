@@ -1,4 +1,4 @@
-import gym
+import gymnasium as gym
 from gym_tetris import TetrisEnv as BaseTetrisEnv
 from gym_tetris import actions
 from nes_py.wrappers import JoypadSpace

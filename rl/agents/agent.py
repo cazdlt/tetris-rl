@@ -1,12 +1,12 @@
 from typing import Any, Protocol
 
-import gym
-from gym.spaces import Box, Discrete
+import gymnasium as gym
+from gymnasium.spaces import Box, Discrete
 
 
 def find_dimension(space: gym.Space) -> tuple[int, ...]:
     if isinstance(space, Discrete):
-        return (space.n,)
+        return (int(space.n),)
     elif isinstance(space, Box):
         return space.shape
     else:
