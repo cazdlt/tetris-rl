@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import random
 import time
 from dataclasses import asdict
@@ -28,6 +29,8 @@ def parse_args() -> argparse.Namespace:
         description="Train and evaluate AfterstateAgent on placement-level NES Tetris."
     )
     parser.add_argument("--arch", type=str, default="resnet", choices=("resnet", "cnn"))
+    parser.add_argument("--channels", type=int, default=64)
+    parser.add_argument("--num-blocks", type=int, default=4)
     parser.add_argument("--level", type=int, default=9)
     parser.add_argument("--episodes", type=int, default=1_500)
     parser.add_argument("--test-episodes", type=int, default=10)
@@ -38,15 +41,35 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--line-weight", type=float, default=2.0)
     parser.add_argument("--survival-bonus", type=float, default=0.01)
     parser.add_argument("--game-over-penalty", type=float, default=5.0)
+    parser.add_argument("--loss-beta", type=float, default=1.0)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lr-end", type=float, default=3e-5)
+    parser.add_argument(
+        "--lr-warmup-frac",
+        type=float,
+        default=0.05,
+        help="Fraction of episodes for linear LR warmup before cosine decay.",
+    )
     parser.add_argument("--gamma", type=float, default=0.99)
+    parser.add_argument(
+        "--n-step",
+        type=int,
+        default=1,
+        help="N-step TD return horizon (1 = standard TD(0)).",
+    )
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--buffer-size", type=int, default=100_000)
     parser.add_argument("--min-buffer-size", type=int, default=1_000)
     parser.add_argument("--target-update-freq", type=int, default=500)
     parser.add_argument("--tau", type=float, default=0.005)
     parser.add_argument("--train-every", type=int, default=2)
+    parser.add_argument(
+        "--eval-every",
+        type=int,
+        default=100,
+        help="Run greedy periodic evaluation every N episodes to select best.pt (0 disables).",
+    )
+    parser.add_argument("--eval-episodes", type=int, default=10)
     parser.add_argument("--eps-start", type=float, default=1.0)
     parser.add_argument("--eps-end", type=float, default=0.02)
     parser.add_argument("--eps-decay-frac", type=float, default=0.3)
@@ -60,6 +83,12 @@ def parse_args() -> argparse.Namespace:
         "--two-ply-test",
         action="store_true",
         help="Also run StackRabbit-style 2-ply lookahead evaluation on real NES.",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=16,
+        help="Pre-filter top-K 1-ply candidates for 2-ply lookahead evaluation.",
     )
     parser.add_argument(
         "--resume",
@@ -106,6 +135,7 @@ def run_episode(
     train: bool = False,
     seed: int | None = None,
     two_ply: bool = False,
+    top_k: int = 16,
     max_moves_per_drop: int = 3,
 ) -> EpisodeResults:
     """Run one placement-level Tetris episode, optionally pushing afterstate TD transitions."""
@@ -126,6 +156,7 @@ def run_episode(
                 placements,
                 next_type,
                 max_moves_per_drop=max_moves_per_drop,
+                top_k=top_k,
                 game_over_penalty=env.game_over_penalty,
             )
             greedy_p = chosen_p
@@ -157,7 +188,7 @@ def run_episode(
                 agent.push_and_train(
                     actual_board,
                     next_type,
-                    -env.game_over_penalty,
+                    reward,
                     zero_board,
                     0,
                     done=True,
@@ -170,6 +201,8 @@ def run_episode(
         placements = next_placements
 
         if trunc:
+            if train and agent.n_step > 1:
+                agent.flush_nstep()
             break
 
     return EpisodeResults(
@@ -229,6 +262,8 @@ def main() -> None:
         )
     agent = AfterstateAgent(
         arch=args.arch,
+        channels=args.channels,
+        num_blocks=args.num_blocks,
         learning_rate=args.lr,
         gamma=args.gamma,
         buffer_size=args.buffer_size,
@@ -241,6 +276,8 @@ def main() -> None:
         line_weight=args.line_weight,
         reward_mode=args.reward_mode,
         survival_bonus=args.survival_bonus,
+        loss_beta=args.loss_beta,
+        n_step=args.n_step,
         device=args.device,
     )
     if args.resume is not None:
@@ -264,18 +301,25 @@ def main() -> None:
     )
 
     episodes: list[EpisodeResults] = []
-    best_metric: tuple[int, float] | None = None
+    best_metric: tuple[float, float] | None = None
     decay_eps = max(1, int(args.episodes * args.eps_decay_frac))
     log_every = max(1, args.episodes // 10)
+    eval_seed = args.seed + 5000
     total_lines = 0
     total_pieces = 0
     t_train_start = time.perf_counter()
 
     try:
+        warmup_eps = int(args.episodes * args.lr_warmup_frac)
         for ep in range(args.episodes):
-            # Linear LR decay across training episodes.
-            lr_frac = 1.0 - ep / max(1, args.episodes - 1)
-            cur_lr = args.lr_end + (args.lr - args.lr_end) * lr_frac
+            # Linear warmup followed by cosine LR decay across training episodes.
+            if warmup_eps > 0 and ep < warmup_eps:
+                cur_lr = args.lr * (ep + 1) / warmup_eps
+            else:
+                decay_total = max(1, args.episodes - warmup_eps - 1)
+                decay_pos = min(1.0, (ep - warmup_eps) / decay_total)
+                cosine = 0.5 * (1.0 + math.cos(math.pi * decay_pos))
+                cur_lr = args.lr_end + (args.lr - args.lr_end) * cosine
             agent.optimizer.param_groups[0]["lr"] = cur_lr
 
             progress = min(1.0, ep / decay_eps)
@@ -286,20 +330,21 @@ def main() -> None:
             total_lines += res.lines or 0
             total_pieces += res.length
 
-            metric = (res.lines or 0, res.total_reward)
-            if best_metric is None or metric > best_metric:
-                best_metric = metric
-                agent.save(
-                    best_ckpt,
-                    metadata={
-                        "episode": ep,
-                        "lines": res.lines,
-                        "score": res.score,
-                        "total_reward": res.total_reward,
-                        "pieces": res.length,
-                    },
-                    include_optimizer=False,
-                )
+            if args.eval_every <= 0:
+                metric = (float(res.lines or 0), res.total_reward)
+                if best_metric is None or metric > best_metric:
+                    best_metric = metric
+                    agent.save(
+                        best_ckpt,
+                        metadata={
+                            "episode": ep,
+                            "lines": res.lines,
+                            "score": res.score,
+                            "total_reward": res.total_reward,
+                            "pieces": res.length,
+                        },
+                        include_optimizer=False,
+                    )
 
             if ep % log_every == 0 or ep == args.episodes - 1:
                 recent = episodes[-log_every:]
@@ -310,15 +355,56 @@ def main() -> None:
                 loss_str = (
                     f"{agent.last_loss:.4f}" if agent.last_loss is not None else "n/a"
                 )
+                q_str = (
+                    f"{agent.last_mean_q:.2f}/{agent.last_max_q:.2f}"
+                    if agent.last_mean_q is not None and agent.last_max_q is not None
+                    else "n/a"
+                )
+                gn_str = (
+                    f"{agent.last_grad_norm:.2f}"
+                    if agent.last_grad_norm is not None
+                    else "n/a"
+                )
                 print(
                     f"[ep {ep + 1:>4}/{args.episodes}] "
                     f"eps={eps:.2f} lr={cur_lr:.1e} "
                     f"ret={res.total_reward:>6.2f} (avg={avg_ret:>6.2f}) "
                     f"pcs={avg_len:>5.1f} "
                     f"lines={res.lines} (avg={avg_lines:.2f}, tot={total_lines}) "
-                    f"loss={loss_str} "
+                    f"loss={loss_str} q={q_str} gn={gn_str} "
                     f"wall={wall:.0f}s ({total_pieces / wall:.1f} pcs/s)"
                 )
+
+            if args.eval_every > 0 and (
+                (ep + 1) % args.eval_every == 0 or ep == args.episodes - 1
+            ):
+                eval_eps = [
+                    run_episode(
+                        train_env,
+                        agent,
+                        eps=0.0,
+                        train=False,
+                        seed=eval_seed + i,
+                    )
+                    for i in range(args.eval_episodes)
+                ]
+                avg_eval_lines = sum(r.lines or 0 for r in eval_eps) / len(eval_eps)
+                avg_eval_ret = sum(r.total_reward for r in eval_eps) / len(eval_eps)
+                print(f"  {_format_eval(f'Eval ep {ep + 1}', eval_eps)}")
+                metric = (avg_eval_lines, avg_eval_ret)
+                if best_metric is None or metric > best_metric:
+                    best_metric = metric
+                    agent.save(
+                        best_ckpt,
+                        metadata={
+                            "episode": ep,
+                            "avg_lines": avg_eval_lines,
+                            "avg_reward": avg_eval_ret,
+                            "eval_episodes": args.eval_episodes,
+                            "eval_seed": eval_seed,
+                        },
+                        include_optimizer=False,
+                    )
 
         train_duration_s = time.perf_counter() - t_train_start
         agent.save(
@@ -404,11 +490,58 @@ def main() -> None:
                         train=False,
                         seed=test_seed + i,
                         two_ply=True,
+                        top_k=args.top_k,
                         max_moves_per_drop=max_moves,
                     )
                     for i in range(args.test_episodes)
                 ]
-                print(_format_eval("Test 2-ply final.pt real NES", two_ply_eps))
+                print(
+                    _format_eval(
+                        f"Test 2-ply (k={args.top_k}) final.pt real NES", two_ply_eps
+                    )
+                )
+
+            if Path(best_ckpt).exists():
+                best_agent = AfterstateAgent(
+                    arch=args.arch,
+                    channels=args.channels,
+                    num_blocks=args.num_blocks,
+                    include_next_piece=not args.no_next_piece,
+                    line_weight=args.line_weight,
+                    reward_mode=args.reward_mode,
+                    survival_bonus=args.survival_bonus,
+                    loss_beta=args.loss_beta,
+                    n_step=args.n_step,
+                    device=args.device,
+                )
+                best_agent.load(best_ckpt, load_optimizer=False)
+                best_test_eps = [
+                    run_episode(
+                        test_env, best_agent, eps=0.0, train=False, seed=test_seed + i
+                    )
+                    for i in range(args.test_episodes)
+                ]
+                print(_format_eval("Test 1-ply best.pt real NES", best_test_eps))
+                if args.two_ply_test:
+                    best_2ply_eps = [
+                        run_episode(
+                            test_env,
+                            best_agent,
+                            eps=0.0,
+                            train=False,
+                            seed=test_seed + i,
+                            two_ply=True,
+                            top_k=args.top_k,
+                            max_moves_per_drop=max_moves,
+                        )
+                        for i in range(args.test_episodes)
+                    ]
+                    print(
+                        _format_eval(
+                            f"Test 2-ply (k={args.top_k}) best.pt real NES",
+                            best_2ply_eps,
+                        )
+                    )
         finally:
             if args.sim:
                 test_env.close()

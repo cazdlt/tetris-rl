@@ -1,6 +1,7 @@
 """Afterstate Value Network agent (CNN or KataGo-style ResNet) for placement-level Tetris RL."""
 
 import random
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -42,15 +43,25 @@ class AfterstateNet(nn.Module):
             nn.Linear(256, 1),
         )
 
-    def forward(
-        self, boards: torch.Tensor, next_pieces: torch.Tensor | None = None
+    def encode_boards(self, boards: torch.Tensor) -> torch.Tensor:
+        """Extract board features independent of `next_pieces`."""
+        return self.conv(boards).flatten(start_dim=1)
+
+    def score_from_features(
+        self, features: torch.Tensor, next_pieces: torch.Tensor | None = None
     ) -> torch.Tensor:
-        feat = self.conv(boards).flatten(start_dim=1)
+        """Score pre-encoded board features conditioned on optional one-hot `next_pieces`."""
+        feat = features
         if self.include_next_piece:
             if next_pieces is None:
                 raise ValueError("next_pieces is required when include_next_piece=True")
             feat = torch.cat([feat, next_pieces], dim=1)
         return self.head(feat).squeeze(-1)
+
+    def forward(
+        self, boards: torch.Tensor, next_pieces: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        return self.score_from_features(self.encode_boards(boards), next_pieces)
 
 
 class _ResBlock(nn.Module):
@@ -115,22 +126,31 @@ class KataGoAfterstateNet(nn.Module):
             nn.Linear(128, 1),
         )
 
-    def forward(
-        self, boards: torch.Tensor, next_pieces: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def encode_boards(self, boards: torch.Tensor) -> torch.Tensor:
+        """Extract board features independent of `next_pieces`."""
         x = self.blocks(self.stem(boards))  # (B, C, 20, 10)
         g_mean = x.mean(dim=(2, 3))
         g_max = x.amax(dim=(2, 3))
         row_feat = self.row_proj(x.mean(dim=3)).flatten(start_dim=1)  # (B, 8*20)
         col_feat = self.col_proj(x.mean(dim=2)).flatten(start_dim=1)  # (B, 8*10)
         spatial_feat = self.spatial_proj(x).flatten(start_dim=1)  # (B, 2*20*10)
+        return torch.cat([g_mean, g_max, row_feat, col_feat, spatial_feat], dim=1)
 
-        parts = [g_mean, g_max, row_feat, col_feat, spatial_feat]
+    def score_from_features(
+        self, features: torch.Tensor, next_pieces: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Score pre-encoded board features conditioned on optional one-hot `next_pieces`."""
+        feat = features
         if self.include_next_piece:
             if next_pieces is None:
                 raise ValueError("next_pieces is required when include_next_piece=True")
-            parts.append(next_pieces)
-        return self.head(torch.cat(parts, dim=1)).squeeze(-1)
+            feat = torch.cat([feat, next_pieces], dim=1)
+        return self.head(feat).squeeze(-1)
+
+    def forward(
+        self, boards: torch.Tensor, next_pieces: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        return self.score_from_features(self.encode_boards(boards), next_pieces)
 
 
 class AfterstateReplayBuffer:
@@ -144,6 +164,7 @@ class AfterstateReplayBuffer:
         self.next_boards = np.zeros((capacity, BOARD_ROWS, BOARD_COLS), dtype=np.uint8)
         self.next_next_pieces = np.zeros(capacity, dtype=np.int64)
         self.dones = np.zeros(capacity, dtype=np.float32)
+        self.discounts = np.ones(capacity, dtype=np.float32)
         self._pos = 0
         self._size = 0
 
@@ -158,6 +179,7 @@ class AfterstateReplayBuffer:
         next_board: np.ndarray,
         next_next_piece: int,
         done: bool,
+        discount: float = 0.99,
     ) -> None:
         self.boards[self._pos] = board
         self.next_pieces[self._pos] = next_piece
@@ -165,12 +187,21 @@ class AfterstateReplayBuffer:
         self.next_boards[self._pos] = next_board
         self.next_next_pieces[self._pos] = next_next_piece
         self.dones[self._pos] = 1.0 if done else 0.0
+        self.discounts[self._pos] = discount
         self._pos = (self._pos + 1) % self.capacity
         self._size = min(self._size + 1, self.capacity)
 
     def sample(
         self, batch_size: int
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
         idx = np.random.randint(0, self._size, size=batch_size, dtype=np.int64)
         return (
             self.boards[idx],
@@ -179,6 +210,7 @@ class AfterstateReplayBuffer:
             self.next_boards[idx],
             self.next_next_pieces[idx],
             self.dones[idx],
+            self.discounts[idx],
         )
 
 
@@ -187,9 +219,19 @@ def _one_hot_pieces(indices: np.ndarray, device: torch.device) -> torch.Tensor:
     return torch.nn.functional.one_hot(t, num_classes=NUM_PIECE_TYPES).to(torch.float32)
 
 
-def _build_net(arch: str, include_next_piece: bool) -> nn.Module:
+def _build_net(
+    arch: str,
+    include_next_piece: bool,
+    *,
+    channels: int = 64,
+    num_blocks: int = 4,
+) -> AfterstateNet | KataGoAfterstateNet:
     if arch == "resnet":
-        return KataGoAfterstateNet(include_next_piece=include_next_piece)
+        return KataGoAfterstateNet(
+            include_next_piece=include_next_piece,
+            channels=channels,
+            num_blocks=num_blocks,
+        )
     if arch == "cnn":
         return AfterstateNet(include_next_piece=include_next_piece)
     raise ValueError(f"Unknown arch {arch!r}. Valid: resnet, cnn")
@@ -202,6 +244,8 @@ class AfterstateAgent:
         self,
         *,
         arch: str = "resnet",
+        channels: int = 64,
+        num_blocks: int = 4,
         learning_rate: float = 3e-4,
         gamma: float = 0.99,
         buffer_size: int = 100_000,
@@ -215,10 +259,17 @@ class AfterstateAgent:
         line_weight: float = 1.0,
         reward_mode: str = "quadratic",
         survival_bonus: float = 0.1,
+        loss_beta: float = 1.0,
+        n_step: int = 1,
         device: str | None = None,
     ):
+        if n_step < 1:
+            raise ValueError(f"n_step must be >= 1, got {n_step}")
         self.arch = arch
+        self.channels = channels
+        self.num_blocks = num_blocks
         self.gamma = gamma
+        self.n_step = n_step
         self.batch_size = batch_size
         self.min_buffer_size = min_buffer_size
         self.target_update_freq = target_update_freq
@@ -229,22 +280,33 @@ class AfterstateAgent:
         self.line_weight = line_weight
         self.reward_mode = reward_mode
         self.survival_bonus = survival_bonus
+        self.loss_beta = loss_beta
         self.device = select_device(device)
+        self._nstep_buf: deque[tuple[np.ndarray, int, float, np.ndarray, int, bool]] = (
+            deque()
+        )
 
-        self.online_net = _build_net(arch, include_next_piece).to(self.device)
-        self.target_net = _build_net(arch, include_next_piece).to(self.device)
+        self.online_net = _build_net(
+            arch, include_next_piece, channels=channels, num_blocks=num_blocks
+        ).to(self.device)
+        self.target_net = _build_net(
+            arch, include_next_piece, channels=channels, num_blocks=num_blocks
+        ).to(self.device)
         self.target_net.load_state_dict(self.online_net.state_dict())
         self.target_net.eval()
 
         self.optimizer = torch.optim.Adam(
             self.online_net.parameters(), lr=learning_rate
         )
-        self.loss_fn = nn.SmoothL1Loss()
+        self.loss_fn = nn.SmoothL1Loss(beta=loss_beta)
         self.replay_buffer = AfterstateReplayBuffer(capacity=buffer_size)
 
         self._steps = 0
         self.num_updates = 0
         self.last_loss: float | None = None
+        self.last_mean_q: float | None = None
+        self.last_max_q: float | None = None
+        self.last_grad_norm: float | None = None
         self._loss_sum = 0.0
         self._loss_count = 0
 
@@ -272,6 +334,43 @@ class AfterstateAgent:
                 else None
             )
             return self.online_net(b_t, n_t).cpu().numpy()
+
+    def _score_boards_expected_next(
+        self, boards: np.ndarray, prev_piece_type: int
+    ) -> np.ndarray:
+        """Score boards once through the backbone and expect over NES 1-reroll 3rd piece.
+
+        Under NES Tetris' 1-reroll generator, given the 2nd piece `prev_piece_type`,
+        repeating it has probability 1/49 and each other piece has probability 8/49.
+        """
+        n_boards = len(boards)
+        with torch.no_grad():
+            b_t = torch.from_numpy(boards[:, None, :, :]).to(
+                self.device, dtype=torch.float32
+            )
+            feats = self.online_net.encode_boards(b_t)
+            if not self.include_next_piece:
+                return self.online_net.score_from_features(feats, None).cpu().numpy()
+
+            # Repeat shared backbone features for all 7 piece types in one batched head pass.
+            feats_7 = feats.repeat(NUM_PIECE_TYPES, 1)
+            piece_ids = torch.arange(
+                NUM_PIECE_TYPES, device=self.device, dtype=torch.int64
+            ).repeat_interleave(n_boards)
+            piece_oh = torch.nn.functional.one_hot(
+                piece_ids, num_classes=NUM_PIECE_TYPES
+            ).to(torch.float32)
+            vals = self.online_net.score_from_features(feats_7, piece_oh).view(
+                NUM_PIECE_TYPES, n_boards
+            )
+            weights = torch.full(
+                (NUM_PIECE_TYPES, 1),
+                8.0 / 49.0,
+                device=self.device,
+                dtype=torch.float32,
+            )
+            weights[prev_piece_type, 0] = 1.0 / 49.0
+            return (vals * weights).sum(dim=0).cpu().numpy()
 
     def select_placement(
         self,
@@ -346,18 +445,9 @@ class AfterstateAgent:
             group_slices.append((int(idx), start, len(all_boards2)))
 
         if all_boards2:
-            # 3rd piece is unknown: average V(s'') over all 7 piece types (or evaluate once if no next_piece).
+            # 3rd piece is unknown: encode boards once and weight by exact NES 1-reroll odds.
             b2_arr = np.stack(all_boards2, axis=0)
-            if self.include_next_piece:
-                v2_sum = np.zeros(len(all_boards2), dtype=np.float32)
-                for pt in range(NUM_PIECE_TYPES):
-                    pt_arr = np.full(len(all_boards2), pt, dtype=np.int64)
-                    v2_sum += self._score_boards(b2_arr, pt_arr)
-                v2 = v2_sum / float(NUM_PIECE_TYPES)
-            else:
-                v2 = self._score_boards(
-                    b2_arr, np.zeros(len(all_boards2), dtype=np.int64)
-                )
+            v2 = self._score_boards_expected_next(b2_arr, next_piece_type)
             imm2_arr = np.array(all_imm2, dtype=np.float32)
             tot2 = imm2_arr + self.gamma * v2
         else:
@@ -375,6 +465,32 @@ class AfterstateAgent:
                 best_idx = idx
         return placements[best_idx]
 
+    def _pop_nstep_transition(self) -> None:
+        """Aggregate `self._nstep_buf` from its head and push one n-step transition."""
+        b0, np0, _, _, _, _ = self._nstep_buf[0]
+        total_r = 0.0
+        discount = 1.0
+        last_nb = self._nstep_buf[0][3]
+        last_nnp = self._nstep_buf[0][4]
+        last_done = False
+        for _, _, r_i, nb_i, nnp_i, d_i in self._nstep_buf:
+            total_r += discount * r_i
+            discount *= self.gamma
+            last_nb = nb_i
+            last_nnp = nnp_i
+            last_done = d_i
+            if d_i:
+                break
+        self.replay_buffer.push(
+            b0, np0, total_r, last_nb, last_nnp, last_done, discount=discount
+        )
+        self._nstep_buf.popleft()
+
+    def flush_nstep(self) -> None:
+        """Flush remaining pending n-step transitions at episode end (truncation)."""
+        while self._nstep_buf:
+            self._pop_nstep_transition()
+
     def push_and_train(
         self,
         board: np.ndarray,
@@ -384,10 +500,26 @@ class AfterstateAgent:
         next_next_piece: int,
         done: bool,
     ) -> float | None:
-        """Store an afterstate transition and run a scheduled TD update."""
-        self.replay_buffer.push(
-            board, next_piece, reward, next_board, next_next_piece, done
-        )
+        """Store an afterstate transition (with optional n-step return) and run a scheduled TD update."""
+        if self.n_step == 1:
+            self.replay_buffer.push(
+                board,
+                next_piece,
+                reward,
+                next_board,
+                next_next_piece,
+                done,
+                discount=self.gamma,
+            )
+        else:
+            self._nstep_buf.append(
+                (board, next_piece, reward, next_board, next_next_piece, done)
+            )
+            if done:
+                self.flush_nstep()
+            elif len(self._nstep_buf) >= self.n_step:
+                self._pop_nstep_transition()
+
         self._steps += 1
         if (
             len(self.replay_buffer) >= self.min_buffer_size
@@ -410,7 +542,7 @@ class AfterstateAgent:
                 tgt_p.lerp_(src_p, self.tau)
 
     def _optimize_step(self) -> float:
-        boards, next_p, rewards, next_boards, next_next_p, dones = (
+        boards, next_p, rewards, next_boards, next_next_p, dones, discounts = (
             self.replay_buffer.sample(self.batch_size)
         )
         b_t = torch.from_numpy(boards[:, None, :, :]).to(
@@ -427,16 +559,19 @@ class AfterstateAgent:
         )
         r_t = torch.from_numpy(rewards).to(self.device)
         d_t = torch.from_numpy(dones).to(self.device)
+        g_t = torch.from_numpy(discounts).to(self.device)
 
         preds = self.online_net(b_t, np_t)
         with torch.no_grad():
             next_v = self.target_net(nb_t, nnp_t)
-            targets = r_t + self.gamma * next_v * (1.0 - d_t)
+            targets = r_t + g_t * next_v * (1.0 - d_t)
 
         loss = self.loss_fn(preds, targets)
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        nn.utils.clip_grad_norm_(self.online_net.parameters(), self.max_grad_norm)
+        grad_norm = nn.utils.clip_grad_norm_(
+            self.online_net.parameters(), self.max_grad_norm
+        )
         self.optimizer.step()
 
         self.num_updates += 1
@@ -444,6 +579,9 @@ class AfterstateAgent:
 
         val = float(loss.item())
         self.last_loss = val
+        self.last_mean_q = float(preds.detach().mean().item())
+        self.last_max_q = float(preds.detach().max().item())
+        self.last_grad_norm = float(grad_norm.item())
         self._loss_sum += val
         self._loss_count += 1
         return val

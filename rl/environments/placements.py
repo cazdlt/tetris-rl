@@ -468,8 +468,6 @@ class TetrisPlacementEnv:
                     action = _ACT_RIGHT
                 elif x > wx:
                     action = _ACT_LEFT
-                elif y < wy:
-                    action = _ACT_DOWN
                 else:
                     action = _ACT_DOWN
             else:
