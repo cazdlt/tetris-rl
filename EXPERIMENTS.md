@@ -311,6 +311,8 @@ Aplicadas sobre el código base (no activas en `task-25`, que ya corría con la 
 | 12 | **`PPO Nature`** (`stack=4`, ROI, `tap`, `e=8`) | `survival_v5` | 2 | `128×8` | 326 | `9.0m` | `-13.23` | `-12.10` *(stoch `-13.89`)* | `943.4` | `6 / 0` | `~510 steps/s` *(mps)* |
 | 13 | **`PPO IMPALA`** (`stack=4`, ROI, `tap`, `e=8`) | `survival_v3` | 2 | `128×8` | 294 | `19.7m` | `-5.58` | `-4.18` *(stoch `-6.44`)* | `829.6` | `4 / 0` | `~227 steps/s` *(mps)* |
 | 14 | **`Afterstate CNN`** (`20×10`, BFS *tucks*, `next`) | `+0.1/pc + lines²` | — | `1` *(off-policy)* | 400 | **`12.1m`** | `-0.53` *(últ. 40)* | **`+1.44`** | **`38.4 pcs`** | **`265 / 11 (avg 2.2, max 4)`** | `~15.6 pcs/s` *(mps)* |
+| 15 | **`Afterstate CNN`** (`20×10`, `--sim`, BFS, `next`) | `+0.1/pc + lines²` | — | `2` *(off-policy)* | 1500 | `13.4m` | `+3.14` *(pico `ep 1200`)* | `+1.23` *(NES real)* | `37.3 pcs` | `3449 / 21 (avg 2.1, max 3)` | **`~65.0 pcs/s`** *(mps)* |
+| 16 | **`Afterstate ResNet-KataGo`** (`20×10`, `--sim`, BFS, `next`, Polyak) | `nes` (`2/5/15/60`, `+0.01/pc`) | — | `2` *(off-policy)* | 1000 | `52.1m` | **`+5.75`** *(pico `ep 401`)* | **`+4.25` 1-ply / `+17.72` 2-ply** *(`best.pt`, NES real)* | **`45.5 / 61.6 pcs`** | **`2849 / 109 (2-ply avg 10.9, max 21)`** | `~12.8 pcs/s` *(mps)* |
 
 ### Conclusiones de la tanda nocturna
 
@@ -530,3 +532,47 @@ Revisión completa de los bucles de entrenamiento, reward shaping, agentes y che
   - **Retorno promedio: `+1.44`**, **piezas promedio: `38.4`**, **líneas promedio: `2.20` (`11` líneas totales, `max=4` en un episodio)** — primer agente en toda la bitácora que limpia líneas de forma consistente en `test` greedy (Exp. 1–13 sacaron `0` líneas en test).
   - **Rollouts verificados en vivo (GUI NES, `final.pt`, greedy):** `seed=1042`: `45` piezas, `4` líneas, `score=2043`, `ret=+5.50`; `seed=1043`: `42` piezas, `3` líneas, `score=1399`, `ret=+2.20`; `seed=1044`: `35` piezas, `2` líneas, `score=997`, `ret=+0.50`.
 - **Lectura clave:** la combinación **Afterstate CNN `20×10` + BFS (*tucks/spins*) + Double-TD** aprendió sola a evitar huecos y limpiar líneas **sin ningún reward shaping manual**, con solo `11.3k` piezas (`12 min`) y todavía lejos de saturar.
+
+## Experimento 15 — `AfterstateAgent` escalado sobre `SimTetrisPlacementEnv` (`1,500` eps, `test` en NES real, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-Afterstate-CNN-sim-lvl9-20261220T192311Z-{train,test}.jsonl`
+**Checkpoints:** `runs/Tetris-Afterstate-CNN-sim-lvl9-20261220T192311Z-{best,final}.pt`
+**Config:** `--sim`, `level=9`, `episodes=1500`, `test_episodes=10` *(en NES real)*, `max_pieces=500`, `train_every=2`, `batch_size=256`, `min_buffer_size=1000`, `target_update_freq=500`, `lr=3e-4`, `eps: 1.0 → 0.02` (30%), `seed=42`.
+**Duración:** **`13.44m`** (`806.3s` train, `52,411` piezas, `25,706` updates, **`~65.0 pcs/s`** — `4.2×` más rápido que Exp. 14)
+
+- **Train (`1,500` eps, `3,449` líneas totales):**
+  - `ep 151`: `avg_ret=-2.73`, `pcs=21.7`, `avg_lines=0.09`, `loss=0.0184`
+  - `ep 451`: `avg_ret=+0.02`, `pcs=31.8`, `avg_lines=1.76`, `loss=0.0515`
+  - `ep 751`: `avg_ret=+1.64`, `pcs=37.9`, `avg_lines=2.77`, `loss=0.1001`
+  - **`ep 1201` (pico):** **`avg_ret=+3.14`**, **`pcs=41.4`**, **`avg_lines=3.73`** (episodios individuales de hasta `7+` líneas)
+  - `ep 1500`: `avg_ret=+2.32`, `pcs=39.3`, `avg_lines=3.05`, `loss=0.1323` *(meseta / leve regresión)*
+- **Evaluación greedy en NES real (`10` eps, `seed=1042..1051`):**
+  - `ret=+1.23`, `pcs=37.3`, `lines=2.10` (`21` líneas totales, `max=3`).
+- **Diagnóstico de la meseta en `~3–4` líneas/ep:**
+  - `AfterstateNet` (3 convs `3×3` → `Flatten(3200) → Linear(256)`) solo tiene un campo receptivo local de `7×7` (no ve filas completas de `10` cols ni huecos profundos bajo el techo de una columna) y **`~820k` parámetros** en la capa `Flatten → Linear` que sobreajustan posiciones absolutas (el `loss` subió de `0.018 → 0.132` sin *decay* de `lr`).
+  - El cuello de botella ya no es velocidad ni el simulador (`65 pcs/s`, `100%` fiel al NES), sino la **arquitectura de `AfterstateNet`** (necesita visión global por fila y columna) y la estabilidad del TD (`lr` constante / objetivo de líneas).
+
+## Experimento 16 — `AfterstateAgent` (`KataGo ResNet 20×10`, reward `nes`, Polyak, `--sim`, 1-ply & 2-ply en NES real, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-Afterstate-resnet-nes-sim-lvl9-20261220T194851Z-{train,test,test-2ply}.jsonl`
+**Checkpoints:** `runs/Tetris-Afterstate-resnet-nes-sim-lvl9-20261220T194851Z-{best,final}.pt`
+**Config:** `arch=resnet` (`KataGoAfterstateNet`, `397,267` params: 4 bloques residuales `3×3` sin downsampling + `GroupNorm` + Global Mean/Max Pooling + pooling por fila/columna + *bottleneck* `1×1`), `--sim`, `level=9`, `episodes=1000`, `test_episodes=10` *(NES real)*, `max_pieces=500`, `reward_mode=nes` (`2.0 / 5.0 / 15.0 / 60.0` según ratio real NES `40/100/300/1200`, `survival_bonus=0.01`, `game_over=-5.0`), `tau=0.005` (Polyak), `lr=3e-4 → 3e-5` (lineal), `batch_size=256`, `train_every=2`, `eps: 1.0 → 0.02` (30%), `seed=42`.
+**Duración:** `52.12m` (`2988.5s` train, `38,132` piezas, `18,567` updates, `~12.8 pcs/s`; `134.5s` test 1-ply + 2-ply)
+
+- **Train (`1,000` eps, `2,849` líneas totales):**
+  - `ep 101`: `eps=0.67`, `avg_lines=0.13`, `pcs=22.8`, `avg_ret=-4.51`, `loss=0.0128`
+  - `ep 201`: `eps=0.35`, `avg_lines=0.61`, `pcs=26.6`, `avg_ret=-3.51`, `loss=0.0255`
+  - `ep 301`: `eps=0.02`, `avg_lines=2.35`, `pcs=36.3`, `avg_ret=+0.08`, `loss=0.0676`
+  - **`ep 401` (pico):** **`avg_lines=5.10`**, **`pcs=46.3`**, **`avg_ret=+5.75`**, `loss=0.0820` (`best.pt` guardado en `ep 363`: **`17` líneas**, `79` piezas, `score=6800`, `ret=+29.79`)
+  - `ep 501–1000`: ligera regresión/meseta TD (`avg_lines=3.54 → 3.85 → 3.28 → 3.54 → 3.15 → 2.99`, `loss` subió a `0.16–0.21`)
+- **Evaluación greedy en NES real (`10` eps, `seed=1042..1051`):**
+  - **`final.pt` (1-ply):** `ret=+0.98`, `pcs=37.8`, **`lines=2.60`** (`max=11`)
+  - **`final.pt` (2-ply):** **`ret=+14.06`**, `pcs=55.7`, **`lines=9.00`** (**`max=21`**)
+  - **`best.pt` (1-ply):** **`ret=+4.25`**, `pcs=45.5`, **`lines=4.40`** (`max=7`) — **`2×`** el mejor 1-ply previo (Exp. 14/15)
+  - **`best.pt` (2-ply):** **`ret=+17.72`**, **`pcs=61.6`**, **`lines=10.90`** (**`max=20`**) — **`5×`** el mejor test previo en NES real
+- **Lectura clave:**
+  1. `KataGoAfterstateNet` + reward `nes` + Polyak rompió claramente el techo de `2.2` líneas/ep (llegando a `4.40` líneas/ep en 1-ply y **`10.90` líneas/ep en 2-ply**, `max=21`, todo en el NES real sin ningún shaping de huecos).
+  2. El *2-ply lookahead* estilo StackRabbit multiplicó el desempeño **`2.5×–3.5×`** gratis sobre la misma red `V(s')`.
+  3. Aun con Polyak y LR decay, TD(0) off-policy volvió a degradarse después del pico en `ep 363–401` (`loss: 0.08 → 0.21`), confirmando que el siguiente salto estructural está en **Afterstate PPO** (GAE on-policy sin *deadly triad*) o **TD n-step / checkpointing por evaluación periódica**.

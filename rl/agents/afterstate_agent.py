@@ -1,4 +1,4 @@
-"""Afterstate CNN Value Network agent for placement-level Tetris Deep RL."""
+"""Afterstate Value Network agent (CNN or KataGo-style ResNet) for placement-level Tetris RL."""
 
 import random
 from pathlib import Path
@@ -11,19 +11,21 @@ from rl.environments.placements import (
     BOARD_COLS,
     BOARD_ROWS,
     NUM_PIECE_TYPES,
+    SPAWN_ORIENTATIONS,
     Placement,
+    compute_line_reward,
+    enumerate_placements,
 )
 
 from .vision import select_device, validate_checkpoint_config
 
 
 class AfterstateNet(nn.Module):
-    """Compact CNN scoring (20, 10) binary Tetris afterstates + optional next-piece one-hot."""
+    """Compact baseline CNN scoring (20, 10) binary Tetris afterstates."""
 
     def __init__(self, include_next_piece: bool = True):
         super().__init__()
         self.include_next_piece = include_next_piece
-        # Preserve 1-cell resolution (holes/wells) with stride=1 on the first two convs.
         self.conv = nn.Sequential(
             nn.Conv2d(1, 32, kernel_size=3, stride=1, padding=1),
             nn.ReLU(),
@@ -32,7 +34,7 @@ class AfterstateNet(nn.Module):
             nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1),
             nn.ReLU(),
         )
-        conv_out_dim = 64 * (BOARD_ROWS // 2) * (BOARD_COLS // 2)  # 64 * 10 * 5 = 3200
+        conv_out_dim = 64 * (BOARD_ROWS // 2) * (BOARD_COLS // 2)
         fc_in = conv_out_dim + (NUM_PIECE_TYPES if include_next_piece else 0)
         self.head = nn.Sequential(
             nn.Linear(fc_in, 256),
@@ -49,6 +51,86 @@ class AfterstateNet(nn.Module):
                 raise ValueError("next_pieces is required when include_next_piece=True")
             feat = torch.cat([feat, next_pieces], dim=1)
         return self.head(feat).squeeze(-1)
+
+
+class _ResBlock(nn.Module):
+    """Pre-act/post-norm 3x3 residual block using GroupNorm (stable under off-policy RL)."""
+
+    def __init__(self, channels: int, groups: int = 8):
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
+        self.norm1 = nn.GroupNorm(groups, channels)
+        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
+        self.norm2 = nn.GroupNorm(groups, channels)
+        self.relu = nn.ReLU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.relu(self.norm1(self.conv1(x)))
+        out = self.norm2(self.conv2(out))
+        return self.relu(x + out)
+
+
+class KataGoAfterstateNet(nn.Module):
+    """AlphaZero/KataGo-style ResNet keeping full 20x10 resolution + global/row/col pooling.
+
+    Combines:
+    - 4 residual 3x3 blocks (stride=1, GroupNorm) preserving 1-cell hole/well detail,
+    - KataGo global mean+max pooling across the board,
+    - Row-wise and column-wise pooled summaries (global fill & column height/hole context),
+    - 1x1 spatial bottleneck (2 channels x 20 x 10) avoiding an overparameterized dense head.
+    """
+
+    def __init__(
+        self,
+        include_next_piece: bool = True,
+        channels: int = 64,
+        num_blocks: int = 4,
+    ):
+        super().__init__()
+        self.include_next_piece = include_next_piece
+        self.stem = nn.Sequential(
+            nn.Conv2d(1, channels, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, channels),
+            nn.ReLU(),
+        )
+        self.blocks = nn.Sequential(*[_ResBlock(channels) for _ in range(num_blocks)])
+        self.row_proj = nn.Conv1d(channels, 8, kernel_size=1)
+        self.col_proj = nn.Conv1d(channels, 8, kernel_size=1)
+        self.spatial_proj = nn.Sequential(
+            nn.Conv2d(channels, 2, kernel_size=1),
+            nn.ReLU(),
+        )
+
+        # global mean+max (2*C) + row (8*20) + col (8*10) + spatial (2*20*10) + next_piece (7)
+        fc_in = (
+            2 * channels
+            + 8 * BOARD_ROWS
+            + 8 * BOARD_COLS
+            + 2 * BOARD_ROWS * BOARD_COLS
+            + (NUM_PIECE_TYPES if include_next_piece else 0)
+        )
+        self.head = nn.Sequential(
+            nn.Linear(fc_in, 128),
+            nn.ReLU(),
+            nn.Linear(128, 1),
+        )
+
+    def forward(
+        self, boards: torch.Tensor, next_pieces: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        x = self.blocks(self.stem(boards))  # (B, C, 20, 10)
+        g_mean = x.mean(dim=(2, 3))
+        g_max = x.amax(dim=(2, 3))
+        row_feat = self.row_proj(x.mean(dim=3)).flatten(start_dim=1)  # (B, 8*20)
+        col_feat = self.col_proj(x.mean(dim=2)).flatten(start_dim=1)  # (B, 8*10)
+        spatial_feat = self.spatial_proj(x).flatten(start_dim=1)  # (B, 2*20*10)
+
+        parts = [g_mean, g_max, row_feat, col_feat, spatial_feat]
+        if self.include_next_piece:
+            if next_pieces is None:
+                raise ValueError("next_pieces is required when include_next_piece=True")
+            parts.append(next_pieces)
+        return self.head(torch.cat(parts, dim=1)).squeeze(-1)
 
 
 class AfterstateReplayBuffer:
@@ -105,42 +187,52 @@ def _one_hot_pieces(indices: np.ndarray, device: torch.device) -> torch.Tensor:
     return torch.nn.functional.one_hot(t, num_classes=NUM_PIECE_TYPES).to(torch.float32)
 
 
+def _build_net(arch: str, include_next_piece: bool) -> nn.Module:
+    if arch == "resnet":
+        return KataGoAfterstateNet(include_next_piece=include_next_piece)
+    if arch == "cnn":
+        return AfterstateNet(include_next_piece=include_next_piece)
+    raise ValueError(f"Unknown arch {arch!r}. Valid: resnet, cnn")
+
+
 class AfterstateAgent:
     """Off-policy Afterstate Double-TD agent scoring legal Tetris board placements."""
 
     def __init__(
         self,
         *,
+        arch: str = "resnet",
         learning_rate: float = 3e-4,
         gamma: float = 0.99,
         buffer_size: int = 100_000,
         batch_size: int = 256,
         min_buffer_size: int = 1_000,
         target_update_freq: int = 500,
+        tau: float = 0.005,
         train_every: int = 1,
         max_grad_norm: float = 10.0,
         include_next_piece: bool = True,
         line_weight: float = 1.0,
+        reward_mode: str = "quadratic",
         survival_bonus: float = 0.1,
         device: str | None = None,
     ):
+        self.arch = arch
         self.gamma = gamma
         self.batch_size = batch_size
         self.min_buffer_size = min_buffer_size
         self.target_update_freq = target_update_freq
+        self.tau = tau
         self.train_every = train_every
         self.max_grad_norm = max_grad_norm
         self.include_next_piece = include_next_piece
         self.line_weight = line_weight
+        self.reward_mode = reward_mode
         self.survival_bonus = survival_bonus
         self.device = select_device(device)
 
-        self.online_net = AfterstateNet(include_next_piece=include_next_piece).to(
-            self.device
-        )
-        self.target_net = AfterstateNet(include_next_piece=include_next_piece).to(
-            self.device
-        )
+        self.online_net = _build_net(arch, include_next_piece).to(self.device)
+        self.target_net = _build_net(arch, include_next_piece).to(self.device)
         self.target_net.load_state_dict(self.online_net.state_dict())
         self.target_net.eval()
 
@@ -163,9 +255,23 @@ class AfterstateAgent:
         return self._loss_sum / self._loss_count
 
     def _immediate_reward(self, placement: Placement) -> float:
-        return self.survival_bonus + self.line_weight * float(
-            placement.lines_cleared**2
+        return self.survival_bonus + compute_line_reward(
+            placement.lines_cleared,
+            line_weight=self.line_weight,
+            reward_mode=self.reward_mode,
         )
+
+    def _score_boards(self, boards: np.ndarray, next_pieces: np.ndarray) -> np.ndarray:
+        with torch.no_grad():
+            b_t = torch.from_numpy(boards[:, None, :, :]).to(
+                self.device, dtype=torch.float32
+            )
+            n_t = (
+                _one_hot_pieces(next_pieces, self.device)
+                if self.include_next_piece
+                else None
+            )
+            return self.online_net(b_t, n_t).cpu().numpy()
 
     def select_placement(
         self,
@@ -173,24 +279,16 @@ class AfterstateAgent:
         next_piece_type: int,
         exploration_factor: float = 0.0,
     ) -> tuple[Placement, Placement, float]:
-        """Return `(chosen_placement, greedy_placement, greedy_immediate_reward)`."""
+        """Return `(chosen_placement, greedy_placement, greedy_immediate_reward)` (1-ply)."""
         if not placements:
             raise ValueError("Cannot select from empty placements list.")
 
-        boards = np.stack([p.board for p in placements], axis=0)[:, None, :, :]
+        boards = np.stack([p.board for p in placements], axis=0)
         next_arr = np.full(len(placements), next_piece_type, dtype=np.int64)
         imm_rewards = np.array(
             [self._immediate_reward(p) for p in placements], dtype=np.float32
         )
-
-        with torch.no_grad():
-            b_t = torch.from_numpy(boards).to(self.device, dtype=torch.float32)
-            n_t = (
-                _one_hot_pieces(next_arr, self.device)
-                if self.include_next_piece
-                else None
-            )
-            values = self.online_net(b_t, n_t).cpu().numpy()
+        values = self._score_boards(boards, next_arr)
 
         scores = imm_rewards + self.gamma * values
         greedy_idx = int(np.argmax(scores))
@@ -202,6 +300,80 @@ class AfterstateAgent:
         else:
             chosen_p = greedy_p
         return chosen_p, greedy_p, greedy_r
+
+    def select_placement_2ply(
+        self,
+        placements: list[Placement],
+        next_piece_type: int,
+        *,
+        max_moves_per_drop: int,
+        top_k: int = 8,
+        game_over_penalty: float = 5.0,
+    ) -> Placement:
+        """StackRabbit-style 2-ply lookahead over `(current_piece, next_piece)` using `V(s'')`."""
+        if not placements:
+            raise ValueError("Cannot select from empty placements list.")
+
+        # Pre-filter top-K 1-ply candidates so 2-ply runs in ~2-4ms per piece.
+        boards1 = np.stack([p.board for p in placements], axis=0)
+        next1 = np.full(len(placements), next_piece_type, dtype=np.int64)
+        imm1 = np.array(
+            [self._immediate_reward(p) for p in placements], dtype=np.float32
+        )
+        v1 = self._score_boards(boards1, next1)
+        scores1 = imm1 + self.gamma * v1
+        k = min(top_k, len(placements))
+        top_indices = np.argpartition(scores1, -k)[-k:]
+
+        next_ori = SPAWN_ORIENTATIONS[next_piece_type]
+        all_boards2: list[np.ndarray] = []
+        all_imm2: list[float] = []
+        group_slices: list[tuple[int, int, int]] = []
+
+        for idx in top_indices:
+            p1 = placements[int(idx)]
+            p2_list = enumerate_placements(
+                p1.board,
+                next_ori,
+                spawn_x=5,
+                spawn_y=0,
+                max_moves_per_drop=max_moves_per_drop,
+            )
+            start = len(all_boards2)
+            for p2 in p2_list:
+                all_boards2.append(p2.board)
+                all_imm2.append(self._immediate_reward(p2))
+            group_slices.append((int(idx), start, len(all_boards2)))
+
+        if all_boards2:
+            # 3rd piece is unknown: average V(s'') over all 7 piece types (or evaluate once if no next_piece).
+            b2_arr = np.stack(all_boards2, axis=0)
+            if self.include_next_piece:
+                v2_sum = np.zeros(len(all_boards2), dtype=np.float32)
+                for pt in range(NUM_PIECE_TYPES):
+                    pt_arr = np.full(len(all_boards2), pt, dtype=np.int64)
+                    v2_sum += self._score_boards(b2_arr, pt_arr)
+                v2 = v2_sum / float(NUM_PIECE_TYPES)
+            else:
+                v2 = self._score_boards(
+                    b2_arr, np.zeros(len(all_boards2), dtype=np.int64)
+                )
+            imm2_arr = np.array(all_imm2, dtype=np.float32)
+            tot2 = imm2_arr + self.gamma * v2
+        else:
+            tot2 = np.empty(0, dtype=np.float32)
+
+        best_idx = int(top_indices[0])
+        best_score = -float("inf")
+        for idx, start, end in group_slices:
+            if start == end:
+                score = float(imm1[idx]) - self.gamma * game_over_penalty
+            else:
+                score = float(imm1[idx]) + self.gamma * float(tot2[start:end].max())
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        return placements[best_idx]
 
     def push_and_train(
         self,
@@ -223,6 +395,19 @@ class AfterstateAgent:
         ):
             return self._optimize_step()
         return None
+
+    def _update_target_net(self) -> None:
+        if self.tau >= 1.0:
+            if self.num_updates % self.target_update_freq == 0:
+                self.target_net.load_state_dict(self.online_net.state_dict())
+            return
+        with torch.no_grad():
+            for tgt_p, src_p in zip(
+                self.target_net.parameters(),
+                self.online_net.parameters(),
+                strict=True,
+            ):
+                tgt_p.lerp_(src_p, self.tau)
 
     def _optimize_step(self) -> float:
         boards, next_p, rewards, next_boards, next_next_p, dones = (
@@ -255,8 +440,7 @@ class AfterstateAgent:
         self.optimizer.step()
 
         self.num_updates += 1
-        if self.num_updates % self.target_update_freq == 0:
-            self.target_net.load_state_dict(self.online_net.state_dict())
+        self._update_target_net()
 
         val = float(loss.item())
         self.last_loss = val
@@ -278,6 +462,7 @@ class AfterstateAgent:
             "steps": self._steps,
             "config": {
                 "algo": "afterstate_td",
+                "arch": self.arch,
                 "include_next_piece": self.include_next_piece,
             },
             "metadata": metadata or {},
@@ -299,6 +484,7 @@ class AfterstateAgent:
             payload,
             {
                 "algo": "afterstate_td",
+                "arch": self.arch,
                 "include_next_piece": self.include_next_piece,
             },
         )

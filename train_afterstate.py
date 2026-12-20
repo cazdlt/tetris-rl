@@ -12,7 +12,14 @@ import numpy as np
 import torch
 
 from rl.agents import AfterstateAgent
-from rl.environments.placements import BOARD_COLS, BOARD_ROWS, TetrisPlacementEnv
+from rl.environments.placements import (
+    BOARD_COLS,
+    BOARD_ROWS,
+    PlacementEnv,
+    SimTetrisPlacementEnv,
+    TetrisPlacementEnv,
+    gravity_frames_for_level,
+)
 from rl.experiment import EpisodeResults
 
 
@@ -20,24 +27,46 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Train and evaluate AfterstateAgent on placement-level NES Tetris."
     )
+    parser.add_argument("--arch", type=str, default="resnet", choices=("resnet", "cnn"))
     parser.add_argument("--level", type=int, default=9)
-    parser.add_argument("--episodes", type=int, default=300)
-    parser.add_argument("--test-episodes", type=int, default=5)
+    parser.add_argument("--episodes", type=int, default=1_500)
+    parser.add_argument("--test-episodes", type=int, default=10)
     parser.add_argument("--max-pieces", type=int, default=500)
-    parser.add_argument("--line-weight", type=float, default=1.0)
-    parser.add_argument("--survival-bonus", type=float, default=0.1)
+    parser.add_argument(
+        "--reward-mode", type=str, default="nes", choices=("nes", "quadratic")
+    )
+    parser.add_argument("--line-weight", type=float, default=2.0)
+    parser.add_argument("--survival-bonus", type=float, default=0.01)
     parser.add_argument("--game-over-penalty", type=float, default=5.0)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr-end", type=float, default=3e-5)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--buffer-size", type=int, default=100_000)
-    parser.add_argument("--min-buffer-size", type=int, default=500)
+    parser.add_argument("--min-buffer-size", type=int, default=1_000)
     parser.add_argument("--target-update-freq", type=int, default=500)
-    parser.add_argument("--train-every", type=int, default=1)
+    parser.add_argument("--tau", type=float, default=0.005)
+    parser.add_argument("--train-every", type=int, default=2)
     parser.add_argument("--eps-start", type=float, default=1.0)
     parser.add_argument("--eps-end", type=float, default=0.02)
-    parser.add_argument("--eps-decay-frac", type=float, default=0.5)
+    parser.add_argument("--eps-decay-frac", type=float, default=0.3)
     parser.add_argument("--no-next-piece", action="store_true")
+    parser.add_argument(
+        "--sim",
+        action="store_true",
+        help="Train on SimTetrisPlacementEnv (1:1 NumPy NES physics) and evaluate on real NES.",
+    )
+    parser.add_argument(
+        "--two-ply-test",
+        action="store_true",
+        help="Also run StackRabbit-style 2-ply lookahead evaluation on real NES.",
+    )
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Optional checkpoint path to resume weights/optimizer from.",
+    )
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -70,12 +99,14 @@ def _save_jsonl(
 
 
 def run_episode(
-    env: TetrisPlacementEnv,
+    env: PlacementEnv,
     agent: AfterstateAgent,
     *,
     eps: float = 0.0,
     train: bool = False,
     seed: int | None = None,
+    two_ply: bool = False,
+    max_moves_per_drop: int = 3,
 ) -> EpisodeResults:
     """Run one placement-level Tetris episode, optionally pushing afterstate TD transitions."""
     t0 = time.perf_counter()
@@ -90,19 +121,28 @@ def run_episode(
     zero_board = np.zeros((BOARD_ROWS, BOARD_COLS), dtype=np.uint8)
 
     while placements:
-        chosen_p, greedy_p, greedy_r = agent.select_placement(
-            placements, next_type, exploration_factor=eps
-        )
-        # Off-policy Bellman backup for the previous afterstate using the greedy next placement.
-        if train and prev_board is not None:
-            agent.push_and_train(
-                prev_board,
-                prev_next_type,
-                greedy_r,
-                greedy_p.board,
+        if two_ply and not train:
+            chosen_p = agent.select_placement_2ply(
+                placements,
                 next_type,
-                done=False,
+                max_moves_per_drop=max_moves_per_drop,
+                game_over_penalty=env.game_over_penalty,
             )
+            greedy_p = chosen_p
+            greedy_r = 0.0
+        else:
+            chosen_p, greedy_p, greedy_r = agent.select_placement(
+                placements, next_type, exploration_factor=eps
+            )
+            if train and prev_board is not None:
+                agent.push_and_train(
+                    prev_board,
+                    prev_next_type,
+                    greedy_r,
+                    greedy_p.board,
+                    next_type,
+                    done=False,
+                )
 
         actual_board, next_next_type, next_placements, reward, term, trunc, info = (
             env.step(chosen_p)
@@ -113,8 +153,6 @@ def run_episode(
         last_info = info
 
         if term:
-            # Terminal transition: record game-over reward against the chosen afterstate's predecessor
-            # (or against the chosen afterstate if the next piece topped out at spawn).
             if train:
                 agent.push_and_train(
                     actual_board,
@@ -144,47 +182,82 @@ def run_episode(
     )
 
 
+def _format_eval(label: str, eps: list[EpisodeResults]) -> str:
+    avg_ret = sum(r.total_reward for r in eps) / len(eps)
+    avg_pcs = sum(r.length for r in eps) / len(eps)
+    avg_lines = sum(r.lines or 0 for r in eps) / len(eps)
+    max_lines = max(r.lines or 0 for r in eps)
+    return (
+        f"[{label} ({len(eps)} eps)] "
+        f"ret={avg_ret:+.2f} pcs={avg_pcs:.1f} lines={avg_lines:.2f} (max={max_lines})"
+    )
+
+
 def main() -> None:
     args = parse_args()
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
-    exp_name = f"Tetris-Afterstate-CNN-lvl{args.level}"
+    sim_suffix = "-sim" if args.sim else ""
+    exp_name = (
+        f"Tetris-Afterstate-{args.arch}-{args.reward_mode}{sim_suffix}-lvl{args.level}"
+    )
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     best_ckpt = f"runs/{exp_name}-{run_id}-best.pt"
     final_ckpt = f"runs/{exp_name}-{run_id}-final.pt"
+    max_moves = max(1, gravity_frames_for_level(args.level) // 2)
 
-    env = TetrisPlacementEnv(
-        level=args.level,
-        line_weight=args.line_weight,
-        survival_bonus=args.survival_bonus,
-        game_over_penalty=args.game_over_penalty,
-        max_pieces=args.max_pieces,
-    )
+    train_env: PlacementEnv
+    if args.sim:
+        train_env = SimTetrisPlacementEnv(
+            level=args.level,
+            line_weight=args.line_weight,
+            reward_mode=args.reward_mode,
+            survival_bonus=args.survival_bonus,
+            game_over_penalty=args.game_over_penalty,
+            max_pieces=args.max_pieces,
+        )
+    else:
+        train_env = TetrisPlacementEnv(
+            level=args.level,
+            line_weight=args.line_weight,
+            reward_mode=args.reward_mode,
+            survival_bonus=args.survival_bonus,
+            game_over_penalty=args.game_over_penalty,
+            max_pieces=args.max_pieces,
+        )
     agent = AfterstateAgent(
+        arch=args.arch,
         learning_rate=args.lr,
         gamma=args.gamma,
         buffer_size=args.buffer_size,
         batch_size=args.batch_size,
         min_buffer_size=args.min_buffer_size,
         target_update_freq=args.target_update_freq,
+        tau=args.tau,
         train_every=args.train_every,
         include_next_piece=not args.no_next_piece,
         line_weight=args.line_weight,
+        reward_mode=args.reward_mode,
         survival_bonus=args.survival_bonus,
         device=args.device,
     )
+    if args.resume is not None:
+        agent.load(args.resume, load_optimizer=True)
 
+    n_params = sum(p.numel() for p in agent.online_net.parameters())
     print(
         f"=== Run Summary ===\n"
         f"  Experiment : {exp_name}\n"
+        f"  Train Env  : {'SimTetrisPlacementEnv (1:1 NumPy)' if args.sim else 'TetrisPlacementEnv (real NES)'}\n"
+        f"  Test Env   : TetrisPlacementEnv (real NES)\n"
         f"  Level      : {args.level}\n"
-        f"  Reward     : survival={args.survival_bonus}, line_weight={args.line_weight}, game_over=-{args.game_over_penalty}\n"
+        f"  Reward     : mode={args.reward_mode}, line_weight={args.line_weight}, survival={args.survival_bonus}, game_over=-{args.game_over_penalty}\n"
         f"  Episodes   : train={args.episodes}, test={args.test_episodes}, max_pieces={args.max_pieces}\n"
         f"  Exploration: linear {args.eps_start:.2f} -> {args.eps_end:.2f} over {args.eps_decay_frac:.0%}\n"
-        f"  Agent      : AfterstateAgent (CNN 20x10, next_piece={agent.include_next_piece}, device={agent.device})\n"
-        f"  Replay/Opt : lr={args.lr}, batch={args.batch_size}, buffer={args.buffer_size}, min_buffer={args.min_buffer_size}, target_sync={args.target_update_freq}\n"
+        f"  Agent      : AfterstateAgent (arch={agent.arch}, params={n_params:,}, next_piece={agent.include_next_piece}, device={agent.device})\n"
+        f"  Replay/Opt : lr={args.lr}->{args.lr_end}, tau={args.tau}, batch={args.batch_size}, buffer={args.buffer_size}, train_every={args.train_every}\n"
         f"  Checkpoints: best={best_ckpt}\n"
         f"  Seed       : {args.seed}\n"
         f"==================="
@@ -200,10 +273,15 @@ def main() -> None:
 
     try:
         for ep in range(args.episodes):
+            # Linear LR decay across training episodes.
+            lr_frac = 1.0 - ep / max(1, args.episodes - 1)
+            cur_lr = args.lr_end + (args.lr - args.lr_end) * lr_frac
+            agent.optimizer.param_groups[0]["lr"] = cur_lr
+
             progress = min(1.0, ep / decay_eps)
             eps = args.eps_start + (args.eps_end - args.eps_start) * progress
             ep_seed = args.seed + ep
-            res = run_episode(env, agent, eps=eps, train=True, seed=ep_seed)
+            res = run_episode(train_env, agent, eps=eps, train=True, seed=ep_seed)
             episodes.append(res)
             total_lines += res.lines or 0
             total_pieces += res.length
@@ -233,8 +311,8 @@ def main() -> None:
                     f"{agent.last_loss:.4f}" if agent.last_loss is not None else "n/a"
                 )
                 print(
-                    f"[ep {ep + 1:>3}/{args.episodes}] "
-                    f"eps={eps:.2f} "
+                    f"[ep {ep + 1:>4}/{args.episodes}] "
+                    f"eps={eps:.2f} lr={cur_lr:.1e} "
                     f"ret={res.total_reward:>6.2f} (avg={avg_ret:>6.2f}) "
                     f"pcs={avg_len:>5.1f} "
                     f"lines={res.lines} (avg={avg_lines:.2f}, tot={total_lines}) "
@@ -260,14 +338,21 @@ def main() -> None:
             episodes,
             metadata={
                 "algo": "afterstate_td",
+                "arch": agent.arch,
+                "n_params": n_params,
+                "sim_train": args.sim,
                 "level": args.level,
+                "reward_mode": args.reward_mode,
                 "line_weight": args.line_weight,
                 "survival_bonus": args.survival_bonus,
                 "game_over_penalty": args.game_over_penalty,
                 "max_pieces": args.max_pieces,
                 "lr": args.lr,
+                "lr_end": args.lr_end,
+                "tau": args.tau,
                 "gamma": args.gamma,
                 "batch_size": args.batch_size,
+                "train_every": args.train_every,
                 "buffer_size": len(agent.replay_buffer),
                 "num_updates": agent.num_updates,
                 "mean_loss": agent.mean_loss,
@@ -287,13 +372,46 @@ def main() -> None:
             f"updates={agent.num_updates}, log={train_log}"
         )
 
-        print("testing (greedy)")
+        print("testing (greedy on real NES)")
         t_test_start = time.perf_counter()
         test_seed = args.seed + 1000
-        test_eps = [
-            run_episode(env, agent, eps=0.0, train=False, seed=test_seed + i)
-            for i in range(args.test_episodes)
-        ]
+        test_env = (
+            TetrisPlacementEnv(
+                level=args.level,
+                line_weight=args.line_weight,
+                reward_mode=args.reward_mode,
+                survival_bonus=args.survival_bonus,
+                game_over_penalty=args.game_over_penalty,
+                max_pieces=args.max_pieces,
+            )
+            if args.sim
+            else train_env
+        )
+        try:
+            test_eps = [
+                run_episode(test_env, agent, eps=0.0, train=False, seed=test_seed + i)
+                for i in range(args.test_episodes)
+            ]
+            print(_format_eval("Test 1-ply final.pt real NES", test_eps))
+
+            two_ply_eps: list[EpisodeResults] = []
+            if args.two_ply_test:
+                two_ply_eps = [
+                    run_episode(
+                        test_env,
+                        agent,
+                        eps=0.0,
+                        train=False,
+                        seed=test_seed + i,
+                        two_ply=True,
+                        max_moves_per_drop=max_moves,
+                    )
+                    for i in range(args.test_episodes)
+                ]
+                print(_format_eval("Test 2-ply final.pt real NES", two_ply_eps))
+        finally:
+            if args.sim:
+                test_env.close()
         test_duration_s = time.perf_counter() - t_test_start
         test_log = _save_jsonl(
             f"runs/{exp_name}-{run_id}-test.jsonl",
@@ -302,6 +420,10 @@ def main() -> None:
             test_eps,
             metadata={
                 "algo": "afterstate_td",
+                "arch": agent.arch,
+                "sim_train": args.sim,
+                "eval_env": "real_nes",
+                "eval_ply": 1,
                 "level": args.level,
                 "seed": test_seed,
                 "max_pieces": args.max_pieces,
@@ -309,16 +431,27 @@ def main() -> None:
                 "test_duration_s": round(test_duration_s, 2),
             },
         )
-        avg_t_ret = sum(r.total_reward for r in test_eps) / len(test_eps)
-        avg_t_pcs = sum(r.length for r in test_eps) / len(test_eps)
-        avg_t_lines = sum(r.lines or 0 for r in test_eps) / len(test_eps)
-        print(
-            f"[Test greedy ({args.test_episodes} eps)] "
-            f"ret={avg_t_ret:+.2f} pcs={avg_t_pcs:.1f} lines={avg_t_lines:.2f} "
-            f"(max={max(r.lines or 0 for r in test_eps)}) | log={test_log}"
-        )
+        if two_ply_eps:
+            _save_jsonl(
+                f"runs/{exp_name}-{run_id}-test-2ply.jsonl",
+                exp_name,
+                "test_2ply",
+                two_ply_eps,
+                metadata={
+                    "algo": "afterstate_td",
+                    "arch": agent.arch,
+                    "sim_train": args.sim,
+                    "eval_env": "real_nes",
+                    "eval_ply": 2,
+                    "level": args.level,
+                    "seed": test_seed,
+                    "max_pieces": args.max_pieces,
+                    "device": str(agent.device),
+                },
+            )
+        print(f"Test duration: {test_duration_s:.1f}s | log={test_log}")
     finally:
-        env.close()
+        train_env.close()
 
 
 if __name__ == "__main__":

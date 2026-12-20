@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+from typing import Protocol
 
 import numpy as np
 
@@ -102,6 +103,26 @@ ORIENTATION_TO_PIECE_TYPE: tuple[int, ...] = (
     6,
     6,
 )
+
+# Spawn orientation index for each piece family 0..6 (Td, Jd, Zh, O, Sh, Ld, Ih).
+SPAWN_ORIENTATIONS: tuple[int, ...] = (2, 7, 8, 10, 11, 14, 18)
+_NES_LINE_SCORES: tuple[int, ...] = (0, 40, 100, 300, 1200)
+_LINE_REWARD_BASES: dict[str, tuple[float, ...]] = {
+    "quadratic": (0.0, 1.0, 4.0, 9.0, 16.0),
+    "nes": (0.0, 1.0, 2.5, 7.5, 30.0),
+}
+
+
+def compute_line_reward(
+    d_lines: int, *, line_weight: float = 1.0, reward_mode: str = "quadratic"
+) -> float:
+    """Compute line-clear reward from `d_lines` (0..4) using quadratic or NES score ratios."""
+    base = _LINE_REWARD_BASES.get(reward_mode)
+    if base is None:
+        valid = ", ".join(sorted(_LINE_REWARD_BASES))
+        raise ValueError(f"Unknown reward_mode {reward_mode!r}. Valid: {valid}")
+    return line_weight * base[max(0, min(d_lines, 4))]
+
 
 # SIMPLE_MOVEMENT action indices: ['NOOP', 'A', 'B', 'right', 'left', 'down']
 _ACT_NOOP = 0
@@ -321,6 +342,7 @@ class TetrisPlacementEnv:
         level: int = 9,
         *,
         line_weight: float = 1.0,
+        reward_mode: str = "quadratic",
         survival_bonus: float = 0.1,
         game_over_penalty: float = 5.0,
         render_mode: str | None = None,
@@ -328,6 +350,7 @@ class TetrisPlacementEnv:
     ):
         self.level = level
         self.line_weight = line_weight
+        self.reward_mode = reward_mode
         self.survival_bonus = survival_bonus
         self.game_over_penalty = game_over_penalty
         self.max_pieces = max_pieces
@@ -471,7 +494,9 @@ class TetrisPlacementEnv:
 
         truncated = (not terminated) and (self._pieces_placed >= self.max_pieces)
 
-        reward = self.survival_bonus + self.line_weight * float(d_lines**2)
+        reward = self.survival_bonus + compute_line_reward(
+            d_lines, line_weight=self.line_weight, reward_mode=self.reward_mode
+        )
         if terminated:
             reward -= self.game_over_penalty
 
@@ -506,3 +531,124 @@ class TetrisPlacementEnv:
 
     def close(self) -> None:
         self.env.close()
+
+
+class PlacementEnv(Protocol):
+    game_over_penalty: float
+
+    def reset(
+        self, seed: int | None = None
+    ) -> tuple[np.ndarray, int, list[Placement]]: ...
+
+    def step(
+        self, placement: Placement
+    ) -> tuple[np.ndarray, int, list[Placement], float, bool, bool, dict]: ...
+
+    def close(self) -> None: ...
+
+
+class SimTetrisPlacementEnv:
+    """Fast 1:1 NumPy placement simulator sharing exact NES piece geometry, BFS, and 1-reroll RNG."""
+
+    def __init__(
+        self,
+        level: int = 9,
+        *,
+        line_weight: float = 1.0,
+        reward_mode: str = "quadratic",
+        survival_bonus: float = 0.1,
+        game_over_penalty: float = 5.0,
+        max_pieces: int = 1_000,
+    ):
+        self.level = level
+        self.line_weight = line_weight
+        self.reward_mode = reward_mode
+        self.survival_bonus = survival_bonus
+        self.game_over_penalty = game_over_penalty
+        self.max_pieces = max_pieces
+        self._max_moves_per_drop = max(1, gravity_frames_for_level(level) // 2)
+        self._rng = np.random.default_rng()
+        self._board = np.zeros((BOARD_ROWS, BOARD_COLS), dtype=np.uint8)
+        self._cur_type = 0
+        self._next_type = 0
+        self._pieces_placed = 0
+        self._total_lines = 0
+        self._total_score = 0
+
+    def _sample_piece_type(self, prev_type: int | None) -> int:
+        """NES Tetris 1-reroll piece generator: uniform in 0..6, reroll once on repeat."""
+        piece = int(self._rng.integers(0, NUM_PIECE_TYPES))
+        if prev_type is not None and piece == prev_type:
+            piece = int(self._rng.integers(0, NUM_PIECE_TYPES))
+        return piece
+
+    def reset(self, seed: int | None = None) -> tuple[np.ndarray, int, list[Placement]]:
+        if seed is not None:
+            self._rng = np.random.default_rng(seed)
+        self._board = np.zeros((BOARD_ROWS, BOARD_COLS), dtype=np.uint8)
+        self._pieces_placed = 0
+        self._total_lines = 0
+        self._total_score = 0
+        self._cur_type = self._sample_piece_type(None)
+        self._next_type = self._sample_piece_type(self._cur_type)
+        return self.get_state()
+
+    def get_state(self) -> tuple[np.ndarray, int, list[Placement]]:
+        cur_ori = SPAWN_ORIENTATIONS[self._cur_type]
+        placements = enumerate_placements(
+            self._board,
+            cur_ori,
+            spawn_x=5,
+            spawn_y=0,
+            max_moves_per_drop=self._max_moves_per_drop,
+        )
+        return self._board, self._next_type, placements
+
+    def step(
+        self, placement: Placement
+    ) -> tuple[np.ndarray, int, list[Placement], float, bool, bool, dict]:
+        d_lines = placement.lines_cleared
+        self._board = placement.board
+        self._pieces_placed += 1
+        self._total_lines += d_lines
+        self._total_score += _NES_LINE_SCORES[min(d_lines, 4)] * (self.level + 1)
+
+        self._cur_type = self._next_type
+        self._next_type = self._sample_piece_type(self._cur_type)
+
+        cur_ori = SPAWN_ORIENTATIONS[self._cur_type]
+        next_placements = enumerate_placements(
+            self._board,
+            cur_ori,
+            spawn_x=5,
+            spawn_y=0,
+            max_moves_per_drop=self._max_moves_per_drop,
+        )
+        terminated = len(next_placements) == 0
+        truncated = (not terminated) and (self._pieces_placed >= self.max_pieces)
+
+        reward = self.survival_bonus + compute_line_reward(
+            d_lines, line_weight=self.line_weight, reward_mode=self.reward_mode
+        )
+        if terminated:
+            reward -= self.game_over_penalty
+
+        step_info = {
+            "lines": self._total_lines,
+            "d_lines": d_lines,
+            "score": self._total_score,
+            "pieces": self._pieces_placed,
+            "actual_board": self._board,
+        }
+        return (
+            self._board,
+            self._next_type,
+            [] if (terminated or truncated) else next_placements,
+            reward,
+            terminated,
+            truncated,
+            step_info,
+        )
+
+    def close(self) -> None:
+        return
