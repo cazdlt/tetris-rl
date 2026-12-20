@@ -25,6 +25,11 @@ def parse_args() -> argparse.Namespace:
         "--arch", type=str, default="nature", choices=("nature", "impala")
     )
     parser.add_argument("--frame-skip", type=int, default=2)
+    parser.add_argument(
+        "--tap-release",
+        action="store_true",
+        help="Release non-down buttons after frame 1 inside FrameSkip to avoid NES DAS/edge-trigger stalls.",
+    )
     parser.add_argument("--num-envs", type=int, default=8)
     parser.add_argument("--num-steps", type=int, default=128)
     parser.add_argument("--total-timesteps", type=int, default=102_400)
@@ -46,7 +51,8 @@ def parse_args() -> argparse.Namespace:
 
 def main():
     args = parse_args()
-    exp_name = f"Tetris-PPO-{args.arch}-{args.reward_mode}-lvl{args.level}-skip{args.frame_skip}-e{args.num_envs}"
+    tap_suffix = "-tap" if args.tap_release else ""
+    exp_name = f"Tetris-PPO-{args.arch}-{args.reward_mode}-lvl{args.level}-skip{args.frame_skip}{tap_suffix}-e{args.num_envs}"
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     best_ckpt = f"runs/{exp_name}-{run_id}-best.pt"
     final_ckpt = f"runs/{exp_name}-{run_id}-final.pt"
@@ -59,6 +65,7 @@ def main():
         level=args.level,
         reward_mode=args.reward_mode,
         frame_skip=args.frame_skip,
+        tap_release=args.tap_release,
         render_mode=None,
     )
     experiment = Experiment(
@@ -85,6 +92,7 @@ def main():
         level=args.level,
         reward_mode=args.reward_mode,
         frame_skip=args.frame_skip,
+        tap_release=args.tap_release,
         max_steps=args.max_steps,
     )
 
@@ -93,7 +101,7 @@ def main():
         f"  Experiment : {exp_name}\n"
         f"  Level      : {args.level}\n"
         f"  Reward     : {args.reward_mode}\n"
-        f"  Frame skip : {args.frame_skip}\n"
+        f"  Frame skip : {args.frame_skip} (tap_release={args.tap_release})\n"
         f"  Vector     : num_envs={args.num_envs}, num_steps={args.num_steps}, rollout_batch={batch_size}\n"
         f"  Updates    : {num_updates} ({actual_timesteps} timesteps), epochs={args.update_epochs}, minibatch={args.minibatch_size}\n"
         f"  Agent      : PPOAgent (arch={agent.arch}, device={agent.device}, lr={args.lr}, ent={args.ent_coef}, clip={args.clip_coef})\n"
@@ -258,9 +266,11 @@ def main():
             "level": args.level,
             "reward_mode": args.reward_mode,
             "frame_skip": args.frame_skip,
+            "tap_release": args.tap_release,
             "num_envs": args.num_envs,
             "num_steps": args.num_steps,
             "total_timesteps": actual_timesteps,
+            "active_timesteps": global_steps,
             "update_epochs": args.update_epochs,
             "minibatch_size": args.minibatch_size,
             "lr": args.lr,
@@ -287,18 +297,32 @@ def main():
     )
     print(f"Saved train log to {train_log}")
 
-    print("testing")
+    print("testing (greedy & stochastic)")
     single_env = Tetris.make_env(
         level=args.level,
         reward_mode=args.reward_mode,
         frame_skip=args.frame_skip,
+        tap_release=args.tap_release,
         render_mode=None,
     )
     experiment.env = single_env
     t_test_start = time.perf_counter()
     test_seed = args.seed + 1000
     test_results = experiment.test(
-        agent, args.test_episodes, args.max_steps, render=False, seed=test_seed
+        agent,
+        args.test_episodes,
+        args.max_steps,
+        render=False,
+        seed=test_seed,
+        exploration_factor=0.0,
+    )
+    stoch_results = experiment.test(
+        agent,
+        args.test_episodes,
+        args.max_steps,
+        render=False,
+        seed=test_seed,
+        exploration_factor=1.0,
     )
     test_duration_s = time.perf_counter() - t_test_start
     total_duration_s = train_duration_s + test_duration_s
@@ -307,9 +331,11 @@ def main():
         phase="test",
         metadata={
             "algo": "ppo",
+            "eval_mode": "greedy",
             "level": args.level,
             "reward_mode": args.reward_mode,
             "frame_skip": args.frame_skip,
+            "tap_release": args.tap_release,
             "arch": agent.arch,
             "seed": test_seed,
             "max_steps": args.max_steps,
@@ -318,12 +344,31 @@ def main():
             "total_duration_s": round(total_duration_s, 2),
         },
     )
+    stoch_log = stoch_results.save_jsonl(
+        f"runs/{exp_name}-{run_id}-test-stoch.jsonl",
+        phase="test_stoch",
+        metadata={
+            "algo": "ppo",
+            "eval_mode": "stochastic",
+            "level": args.level,
+            "reward_mode": args.reward_mode,
+            "frame_skip": args.frame_skip,
+            "tap_release": args.tap_release,
+            "arch": agent.arch,
+            "seed": test_seed,
+            "max_steps": args.max_steps,
+            "device": str(agent.device),
+        },
+    )
+    print("[Test greedy]")
     print(test_results.summary())
+    print("[Test stochastic]")
+    print(stoch_results.summary())
     print(
         f"Test duration: {test_duration_s:.1f}s | "
         f"Total duration: {total_duration_s:.1f}s ({total_duration_s / 60:.2f}m)"
     )
-    print(f"Saved test log to {test_log}")
+    print(f"Saved test logs to {test_log}, {stoch_log}")
     single_env.close()
 
 

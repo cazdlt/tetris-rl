@@ -66,6 +66,14 @@ SURVIVAL_REWARD_CONFIGS: dict[str, SurvivalRewardConfig] = {
         bumpiness_weight=0.05,
         row_potential_weight=2.0,
     ),
+    "survival_v5": SurvivalRewardConfig(
+        line_weight=10.0,
+        game_over_penalty=5.0,
+        lock_bonus=0.2,
+        holes_weight=0.4,
+        bumpiness_weight=0.03,
+        row_potential_weight=4.0,
+    ),
 }
 
 _JOYPAD_BUTTON_MAP = {
@@ -123,6 +131,11 @@ REWARD_MODES: dict[str, dict[str, bool]] = {
         "penalize_height": False,
     },
     "survival_v4": {
+        "reward_score": False,
+        "reward_lines": False,
+        "penalize_height": False,
+    },
+    "survival_v5": {
         "reward_score": False,
         "reward_lines": False,
         "penalize_height": False,
@@ -354,14 +367,30 @@ gym.envs.registration.register(
 
 
 class FrameSkip(gym.Wrapper):
-    """Repeat each action for `skip` steps, summing rewards and stopping early on done."""
+    """Repeat each action for `skip` steps, summing rewards and stopping early on done.
 
-    def __init__(self, env: gym.Env, skip: int = 4, copy_obs: bool = False):
+    When `tap_release=True`, non-hold actions (e.g. rotate/left/right) are sent on the
+    first frame and followed by `noop_action` on remaining frames so NES edge-triggered
+    buttons and DAS behave deterministically on every decision step.
+    """
+
+    def __init__(
+        self,
+        env: gym.Env,
+        skip: int = 4,
+        copy_obs: bool = False,
+        tap_release: bool = False,
+        hold_actions: tuple[int, ...] = (),
+        noop_action: int = 0,
+    ):
         if skip < 1:
             raise ValueError(f"skip must be >= 1, got {skip}")
         super().__init__(env)
         self.skip = skip
         self._copy_obs = copy_obs
+        self._tap_release = tap_release
+        self._hold_actions = frozenset(hold_actions)
+        self._noop_action = noop_action
 
     def reset(self, **kwargs):
         obs, info = self.env.reset(**kwargs)
@@ -375,14 +404,20 @@ class FrameSkip(gym.Wrapper):
         truncated = False
         obs = None
         info = {}
-        for _ in range(self.skip):
-            obs, reward, terminated, truncated, info = self.env.step(action)
+        release_rest = self._tap_release and int(action) not in self._hold_actions
+        for i in range(self.skip):
+            step_action = self._noop_action if (release_rest and i > 0) else action
+            obs, reward, terminated, truncated, info = self.env.step(step_action)
             total_reward += float(reward)
             if terminated or truncated:
                 break
         if self._copy_obs and obs is not None:
             obs = obs.copy()
         return obs, total_reward, terminated, truncated, info
+
+
+_SIMPLE_MOVEMENT_HOLD_ACTIONS = (actions.SIMPLE_MOVEMENT.index(["down"]),)
+_SIMPLE_MOVEMENT_NOOP_ACTION = actions.SIMPLE_MOVEMENT.index(["NOOP"])
 
 
 class Tetris(Environment):
@@ -392,6 +427,7 @@ class Tetris(Environment):
         level: int = 18,
         reward_mode: str = "lines_height",
         frame_skip: int = 1,
+        tap_release: bool = False,
         copy_screen: bool = True,
         render_mode: str | None = None,
         **kwargs,
@@ -402,6 +438,10 @@ class Tetris(Environment):
         if reward_mode not in REWARD_MODES:
             valid = ", ".join(sorted(REWARD_MODES))
             raise ValueError(f"Unknown reward_mode {reward_mode!r}. Valid: {valid}")
+        if tap_release and frame_skip < 2:
+            raise ValueError(
+                f"tap_release requires frame_skip >= 2, got frame_skip={frame_skip}"
+            )
         inner_copy_screen = copy_screen and frame_skip == 1
         env = gym.make(
             "TetrisA-v4",
@@ -414,7 +454,14 @@ class Tetris(Environment):
         )
         env = JoypadSpace(env, actions.SIMPLE_MOVEMENT)
         if frame_skip > 1:
-            env = FrameSkip(env, skip=frame_skip, copy_obs=copy_screen)
+            env = FrameSkip(
+                env,
+                skip=frame_skip,
+                copy_obs=copy_screen,
+                tap_release=tap_release,
+                hold_actions=_SIMPLE_MOVEMENT_HOLD_ACTIONS,
+                noop_action=_SIMPLE_MOVEMENT_NOOP_ACTION,
+            )
         return env
 
     @staticmethod
@@ -423,18 +470,24 @@ class Tetris(Environment):
         level: int = 18,
         reward_mode: str = "lines_height",
         frame_skip: int = 1,
+        tap_release: bool = False,
         max_steps: int | None = None,
         shared_memory: bool = True,
     ) -> gym.vector.AsyncVectorEnv:
         """Create an AsyncVectorEnv running `num_envs` independent Tetris instances."""
         if num_envs < 1:
             raise ValueError(f"num_envs must be >= 1, got {num_envs}")
+        if tap_release and frame_skip < 2:
+            raise ValueError(
+                f"tap_release requires frame_skip >= 2, got frame_skip={frame_skip}"
+            )
 
         def _make_one():
             env = Tetris.make_env(
                 level=level,
                 reward_mode=reward_mode,
                 frame_skip=frame_skip,
+                tap_release=tap_release,
                 copy_screen=True,
                 render_mode=None,
             )

@@ -17,6 +17,7 @@ Registro cronológico de experimentos, configuraciones y métricas observadas.
   - `survival_v2`: corrige el *reward hacking* de `survival_v1` (suicidio rápido + soft-drop): quita `-0.001`/frame y `d_score`, da `+0.5` al fijar cada pieza (no por frame → evita *stalling*), deltas simétricos de `holes`/`bumpiness`/`agg_height`, `+10.0 * d_lines²` y `-10.0` en `game_over`.
   - `survival_v3`: potencial de completitud horizontal `4.0 * sum((cells_r / 10)²)` al fijar pieza + `+0.2` lock bonus, `-0.3 * Δholes`, `-0.03 * Δbumpiness` (sin `Δagg_height`, sin `d_score`, sin penalty/frame), `+10.0 * d_lines²` y `-5.0` en `game_over`.
   - `survival_v4`: ajuste sobre `v3` tras observar exceso de huecos tapados (`holes=54` en Exp. 7): baja `row_potential` a `2.0`, sube penalización de `Δholes` a `-0.5`, sube `lock_bonus` a `+0.3`, `Δbumpiness` `-0.05`, y líneas `+15.0 * d_lines²`.
+  - `survival_v5`: ablación de 1 sola variable sobre `v3`: sube `Δholes` de `-0.3` a `-0.4` manteniendo intactos `row_potential=4.0`, `lock_bonus=0.2`, `Δbumpiness=-0.03`, `line_weight=10.0` y `game_over=-5.0`.
   - `custom`: invoca `TetrisGymEnv._get_custom_reward()` (hook dummy retornando `0.0` para prototipos rápidos antes de versionarlos como `*_vN`).
 
 ## Tracking de corridas (`JSONL`)
@@ -306,6 +307,10 @@ Aplicadas sobre el código base (no activas en `task-25`, que ya corría con la 
 | 8 | `Nature` (`stack=4`, ROI, `e=8`) | `survival_v3` | 2 | 4 | 240 | `20.7m` | `-9.85` | `-13.80` *(audit)* | `407.8` | `0 / 0` | `~112 steps/s` *(mps)* |
 | 9 | **`PPO Nature`** (`stack=4`, ROI, `e=8`) | `survival_v3` | 2 | `128×8` | 179 | **`4.2m`** | `-8.82` | `-14.64` | `613.4` | **`2 / 0`** | **`~523 steps/s`** *(mps)* |
 | 10 | **`PPO Nature`** (`stack=4`, ROI, `e=8`) | `survival_v4` | 2 | `128×8` | 172 | **`4.1m`** | `-24.12` | `-18.89` | `443.0` | `1 / 0` | **`~529 steps/s`** *(mps)* |
+| 11 | **`PPO Nature`** (`stack=4`, ROI, `tap`, `e=8`) | `survival_v3` | 2 | `128×8` | 611 | **`17.2m`** | **`-3.78`** | **`-1.82`** *(stoch `+1.30`)* | `786.4` | **`14 / 0`** | **`~517 steps/s`** *(mps)* |
+| 12 | **`PPO Nature`** (`stack=4`, ROI, `tap`, `e=8`) | `survival_v5` | 2 | `128×8` | 326 | `9.0m` | `-13.23` | `-12.10` *(stoch `-13.89`)* | `943.4` | `6 / 0` | `~510 steps/s` *(mps)* |
+| 13 | **`PPO IMPALA`** (`stack=4`, ROI, `tap`, `e=8`) | `survival_v3` | 2 | `128×8` | 294 | `19.7m` | `-5.58` | `-4.18` *(stoch `-6.44`)* | `829.6` | `4 / 0` | `~227 steps/s` *(mps)* |
+| 14 | **`Afterstate CNN`** (`20×10`, BFS *tucks*, `next`) | `+0.1/pc + lines²` | — | `1` *(off-policy)* | 400 | **`12.1m`** | `-0.53` *(últ. 40)* | **`+1.44`** | **`38.4 pcs`** | **`265 / 11 (avg 2.2, max 4)`** | `~15.6 pcs/s` *(mps)* |
 
 ### Conclusiones de la tanda nocturna
 
@@ -442,3 +447,85 @@ Revisión completa de los bucles de entrenamiento, reward shaping, agentes y che
    - **Aperturas de NES Tetris (`17 / 49` pares `(current_piece, next_piece)`):** al aislar frame por frame en `_did_reset()`, NES Tetris elige **ambas** piezas iniciales en un solo frame (`f=3`) desde el LFSR `0x0017:0x0019` (correlación nativa de 1 paso). Incluso re-sembrando `0x0017:0x0019` en cada frame o variando el número de frames previos persiste `17 / 49`; no se altera el RNG del juego. `_did_reset()` se simplificó a llamar `_set_seed()` una sola vez antes del loop de 14 frames.
    - `experiment.test()` en `main.py` y `train_ppo.py` evalúa los pesos finales en memoria (`final.pt`), no `best.pt`.
    - `PPOAgent.pick_action(state, exploration_factor)` hace muestreo estocástico puro de `Categorical(logits)` para cualquier `exploration_factor > 0` (no ε-greedy).
+
+## Experimento 11 — `PPOAgent` (`Nature`, `survival_v3`, `tap_release=True`, `512k` pasos, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-PPO-nature-survival_v3-lvl9-skip2-tap-e8-20261220T175541Z-{train,test,test-stoch}.jsonl`
+**Checkpoints:** `runs/Tetris-PPO-nature-survival_v3-lvl9-skip2-tap-e8-20261220T175541Z-{best,final}.pt`
+**Config:** `arch=nature`, `reward_mode=survival_v3`, `level=9`, `frame_skip=2`, `tap_release=True`, `num_envs=8`, `num_steps=128`, `total_timesteps=512_000` (`500` updates, `511,389` pasos activos), `ent_coef=0.008`, `lr=2.5e-4` (decay lineal), `seed=42`.
+**Duración:** `17.16m` (`991.1s` train + `38.7s` test greedy & stochastic)
+
+- **Train (`611` eps, `~517 steps/s`):**
+  - Retorno global: **`-3.78`** (`min -25.82`, **`max +26.76`**), pasos avg: **`829.6`**, **`lines=14`** (`14` episodios con `1` línea).
+  - Entropía: **`1.79 → 1.27–1.41`** (`upd 250`: `ret=+0.44`, `len=939.5`, `lines=6`, `ent=1.31`).
+
+| Bloque (122 eps) | Retorno avg | Pasos avg | Líneas |
+| --- | ---: | ---: | ---: |
+| `000–121` | `-10.00` | `618.4` | `0` |
+| `122–243` | `-4.81` | `849.1` | `4` |
+| `244–365` | `-2.10` | `900.6` | `2` |
+| `366–487` | `-1.21` | `897.1` | `3` |
+| `488–610` | **`-0.81`** | `882.2` | **`5`** |
+
+- **Evaluación (`5` eps, `seed=1042..1046`):**
+  - **Greedy:** `ret=-1.82` (`min -9.62`, `max +1.22`), `len=786.4`, `lines=0`.
+  - **Stochastic:** **`ret=+1.30`** (`min -2.25`, **`max +8.61`**), `len=891.6`, `lines=0`.
+- **Auditoría `final.pt` (`seeds 100–104`):**
+  - **Greedy:** `ret=-1.09`, `len=819.8`, **`locks=23.6`**, `holes=69.0`, **`bump=15.8`**, **`max_row=7.4`**, `lines=0`. Acciones: **`down 29%, left 28%, right 22%, B 21%, NOOP 1%, A 0%`**.
+  - **Stochastic:** `ret=-3.18`, `len=838.2`, `locks=23.2`, `holes=71.4`, `bump=19.2`, `max_row=7.6`, `lines=0`. Acciones: `down 26%, left 24%, B 18%, right 17%, NOOP 9%, A 6%`.
+- **Lectura clave:** primera curva de aprendizaje monotónica en todos los bloques (`-10.00 → -0.81`), sin colapso en `greedy` gracias a `tap_release`, máximo histórico de piezas colocadas (`23.6`) y tablero más plano (`bump=15.8`, `max_row=7.4`). El principal freno restante es el alto número de huecos (`69.0`) y que la política aún no ha convergido (`ent=1.41`).
+
+## Experimento 12 — `PPOAgent` (`Nature`, `survival_v5`, `tap_release=True`, `256k` pasos, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-PPO-nature-survival_v5-lvl9-skip2-tap-e8-20261220T181854Z-{train,test,test-stoch}.jsonl`
+**Checkpoints:** `runs/Tetris-PPO-nature-survival_v5-lvl9-skip2-tap-e8-20261220T181854Z-{best,final}.pt`
+**Config:** idéntica a Exp. 11 salvo `reward_mode=survival_v5` (`holes_weight=0.4`) y `total_timesteps=256_000` (`250` updates).
+**Duración:** `9.04m` (`502.5s` train + `40.1s` test)
+
+- **Train (`326` eps, `~510 steps/s`):**
+  - Retorno global: **`-13.23`**, pasos avg: **`772.7`**, **`lines=6`**, entropía final: **`1.67`** (vs. `1.31` en Exp. 11 en `upd 250`).
+- **Evaluación (`5` eps, `seed=1042..1046`):**
+  - **Greedy:** `ret=-12.10`, `len=943.4`, `lines=0`.
+  - **Stochastic:** `ret=-13.89`, `len=855.6`, `lines=0`.
+- **Auditoría `final.pt` (`greedy`, `seeds 100–104`):** `ret=-10.05`, `len=928.0`, `locks=21.8`, `holes=66.8`, `bump=21.8`, **`max_row=7.8`**, `lines=0`. Acciones: `right 33%, left 26%, A 22%, NOOP 18%, down 1%`.
+- **Lectura clave:** subir `holes_weight` de `0.3 → 0.4` frenó la caída de entropía (`1.67` vs. `1.31` al mismo punto `upd 250`), aunque mantuvo las mismas `6` líneas y episodios largos (`943` pasos en test greedy).
+
+## Experimento 13 — `PPOAgent` (`IMPALA`, `survival_v3`, `tap_release=True`, `256k` pasos, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-PPO-impala-survival_v3-lvl9-skip2-tap-e8-20261220T182839Z-{train,test,test-stoch}.jsonl`
+**Checkpoints:** `runs/Tetris-PPO-impala-survival_v3-lvl9-skip2-tap-e8-20261220T182839Z-{best,final}.pt`
+**Config:** idéntica a Exp. 11 salvo `arch=impala` y `total_timesteps=256_000` (`250` updates).
+**Duración:** `19.67m` (`1130.7s` train + `49.2s` test)
+
+- **Train (`294` eps, `~227 steps/s` — `~2.2×` más lento que `Nature`):**
+  - Retorno global: **`-5.58`**, pasos avg: **`853.4`**, **`lines=4`**, entropía final: **`1.67`** (pico en `upd 125`: **`ret=+0.48`, `len=994.9`, `ent=1.48`**).
+- **Evaluación (`5` eps, `seed=1042..1046`):**
+  - **Greedy:** `ret=-4.18`, `len=829.6`, `lines=0`.
+  - **Stochastic:** `ret=-6.44`, `len=856.4`, `lines=0`.
+- **Auditoría `final.pt` (`greedy`, `seeds 100–104`):** `ret=-9.50`, `len=713.4`, `locks=15.6`, `holes=54.2`, `bump=37.6`, `max_row=6.0`, `lines=0`. Acciones: `B 61%, left 16%, right 14%, A 7%, NOOP 2%`.
+- **Lectura clave:** `IMPALA` despegó en la mitad de muestras que `Nature` (`upd 125` ya positivo con `len=995`), pero luego osciló (`-7.62 → -1.77 → -4.61`) al enfriarse el `lr` lineal en `250` updates y cuesta `2.2×` más tiempo por paso; por minuto de reloj, `Nature` (`517 steps/s`) sigue siendo más rentable para control puro.
+
+## Experimento 14 — `AfterstateAgent` (`CNN 20×10` + `next_piece`, BFS con *tucks/spins*, `level=9`, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-Afterstate-CNN-lvl9-20261220T184933Z-{train,test}.jsonl`
+**Checkpoints:** `runs/Tetris-Afterstate-CNN-lvl9-20261220T184933Z-{best,final}.pt`
+**Script:** `train_afterstate.py` (`rl/environments/placements.py`, `rl/agents/afterstate_agent.py`)
+**Config:** `level=9`, `episodes=400`, `max_pieces=500`, reward limpio (`survival=+0.1/pieza`, `line_weight=1.0 * lines²`, `game_over=-5.0`, **sin shaping de huecos/altura/bumpiness**), `batch_size=256`, `min_buffer_size=500`, `target_update_freq=500`, `lr=3e-4`, `eps: 1.0 → 0.02` (40%), `seed=42`.
+**Duración:** **`12.10m`** (`726.2s` train, `11,349` piezas, `10,850` updates, `~15.6 pcs/s`)
+
+- **Train (`400` eps):**
+  - **Líneas totales: `265`** (**`19×` más** que el mejor PPO en menos tiempo).
+  - Evolución monotónica por bloque de `40` episodios:
+    - `ep 001–040`: `avg_ret=-2.59`, `pcs=22.6`, `avg_lines=0.15` (`6` líneas)
+    - `ep 081–120`: `avg_ret=-2.27`, `pcs=24.0`, `avg_lines=0.33`
+    - `ep 121–160`: `avg_ret=-1.63`, `pcs=27.1`, `avg_lines=0.65`
+    - `ep 281–320`: `avg_ret=-1.00`, `pcs=31.5`, `avg_lines=0.80`
+    - `ep 321–360`: `avg_ret=-0.64`, `pcs=32.1`, `avg_lines=1.10`
+    - `ep 361–400`: **`avg_ret=-0.53`, `pcs=32.2`, `avg_lines=1.20`** *(aún en ascenso al terminar)*
+- **Evaluación greedy (`5` eps, `seed=1042..1046`):**
+  - **Retorno promedio: `+1.44`**, **piezas promedio: `38.4`**, **líneas promedio: `2.20` (`11` líneas totales, `max=4` en un episodio)** — primer agente en toda la bitácora que limpia líneas de forma consistente en `test` greedy (Exp. 1–13 sacaron `0` líneas en test).
+- **Lectura clave:** la combinación **Afterstate CNN `20×10` + BFS (*tucks/spins*) + Double-TD** aprendió sola a evitar huecos y limpiar líneas **sin ningún reward shaping manual**, con solo `11.3k` piezas (`12 min`) y todavía lejos de saturar.

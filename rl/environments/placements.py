@@ -1,0 +1,507 @@
+"""NES Tetris placement enumeration (BFS with tucks/spins) and closed-loop executor."""
+
+from collections import deque
+from dataclasses import dataclass
+
+import numpy as np
+
+from .tetris import _EMPTY_TILE, Tetris
+
+BOARD_ROWS = 20
+BOARD_COLS = 10
+NUM_PIECE_TYPES = 7
+
+# Exact (dr, dc) offsets relative to NES RAM (y=0x0061, x=0x0060) for all 19 orientations
+# in gym_tetris._PIECE_ORIENTATION_TABLE:
+# ['Tu','Tr','Td','Tl','Jl','Ju','Jr','Jd','Zh','Zv','O','Sh','Sv','Lr','Ld','Ll','Lu','Iv','Ih']
+PIECE_OFFSETS: tuple[tuple[tuple[int, int], ...], ...] = (
+    ((-1, 0), (0, -1), (0, 0), (0, 1)),  # 0: Tu
+    ((-1, 0), (0, 0), (0, 1), (1, 0)),  # 1: Tr
+    ((0, -1), (0, 0), (0, 1), (1, 0)),  # 2: Td (spawn)
+    ((-1, 0), (0, -1), (0, 0), (1, 0)),  # 3: Tl
+    ((-1, 0), (0, 0), (1, -1), (1, 0)),  # 4: Jl
+    ((-1, -1), (0, -1), (0, 0), (0, 1)),  # 5: Ju
+    ((-1, 0), (-1, 1), (0, 0), (1, 0)),  # 6: Jr
+    ((0, -1), (0, 0), (0, 1), (1, 1)),  # 7: Jd (spawn)
+    ((0, -1), (0, 0), (1, 0), (1, 1)),  # 8: Zh (spawn)
+    ((-1, 1), (0, 0), (0, 1), (1, 0)),  # 9: Zv
+    ((0, -1), (0, 0), (1, -1), (1, 0)),  # 10: O (spawn)
+    ((0, 0), (0, 1), (1, -1), (1, 0)),  # 11: Sh (spawn)
+    ((-1, 0), (0, 0), (0, 1), (1, 1)),  # 12: Sv
+    ((-1, 0), (0, 0), (1, 0), (1, 1)),  # 13: Lr
+    ((0, -1), (0, 0), (0, 1), (1, -1)),  # 14: Ld (spawn)
+    ((-1, -1), (-1, 0), (0, 0), (1, 0)),  # 15: Ll
+    ((-1, 1), (0, -1), (0, 0), (0, 1)),  # 16: Lu
+    ((-2, 0), (-1, 0), (0, 0), (1, 0)),  # 17: Iv
+    ((0, -2), (0, -1), (0, 0), (0, 1)),  # 18: Ih (spawn)
+)
+
+# Exact NES A (clockwise) and B (counter-clockwise) orientation transitions.
+ROTATE_A: tuple[int, ...] = (
+    1,
+    2,
+    3,
+    0,  # T: Tu->Tr->Td->Tl->Tu
+    5,
+    6,
+    7,
+    4,  # J: Jl->Ju->Jr->Jd->Jl
+    9,
+    8,  # Z
+    10,  # O
+    12,
+    11,  # S
+    14,
+    15,
+    16,
+    13,  # L: Lr->Ld->Ll->Lu->Lr
+    18,
+    17,  # I
+)
+ROTATE_B: tuple[int, ...] = (
+    3,
+    0,
+    1,
+    2,  # T
+    7,
+    4,
+    5,
+    6,  # J
+    9,
+    8,  # Z
+    10,  # O
+    12,
+    11,  # S
+    16,
+    13,
+    14,
+    15,  # L
+    18,
+    17,  # I
+)
+
+# Map each of the 19 orientation indices to piece family 0..6 (T, J, Z, O, S, L, I).
+ORIENTATION_TO_PIECE_TYPE: tuple[int, ...] = (
+    0,
+    0,
+    0,
+    0,
+    1,
+    1,
+    1,
+    1,
+    2,
+    2,
+    3,
+    4,
+    4,
+    5,
+    5,
+    5,
+    5,
+    6,
+    6,
+)
+
+# SIMPLE_MOVEMENT action indices: ['NOOP', 'A', 'B', 'right', 'left', 'down']
+_ACT_NOOP = 0
+_ACT_A = 1
+_ACT_B = 2
+_ACT_RIGHT = 3
+_ACT_LEFT = 4
+_ACT_DOWN = 5
+
+# NES NTSC frames per 1-row gravity drop by level (0..29+).
+_NES_GRAVITY_FRAMES: tuple[int, ...] = (
+    48,
+    43,
+    38,
+    33,
+    28,
+    23,
+    18,
+    13,
+    8,
+    6,
+    5,
+    5,
+    5,
+    4,
+    4,
+    4,
+    3,
+    3,
+    3,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    1,
+)
+
+
+@dataclass(frozen=True)
+class Placement:
+    """A reachable final piece placement with its resulting cleared board and waypoints."""
+
+    board: np.ndarray  # (20, 10) uint8 binary board AFTER clearing full lines
+    lines_cleared: int
+    target_x: int
+    target_y: int
+    target_ori: int
+    waypoints: tuple[
+        tuple[int, int, int], ...
+    ]  # (x, y, ori) path from spawn to landing
+
+
+def gravity_frames_for_level(level: int) -> int:
+    """Return NES NTSC frames per row drop for a given level."""
+    idx = max(0, min(level, len(_NES_GRAVITY_FRAMES) - 1))
+    return _NES_GRAVITY_FRAMES[idx]
+
+
+def is_valid_pose(board: np.ndarray, x: int, y: int, ori: int) -> bool:
+    """Check whether piece orientation `ori` at `(x, y)` fits within bounds and empty cells."""
+    for dr, dc in PIECE_OFFSETS[ori]:
+        r = y + dr
+        c = x + dc
+        if c < 0 or c >= BOARD_COLS or r >= BOARD_ROWS:
+            return False
+        if r >= 0 and board[r, c] != 0:
+            return False
+    return True
+
+
+def apply_placement(
+    board: np.ndarray, x: int, y: int, ori: int
+) -> tuple[np.ndarray, int]:
+    """Place piece at `(x, y, ori)` on binary board, clear full rows, and return `(new_board, lines)`."""
+    out = board.copy()
+    for dr, dc in PIECE_OFFSETS[ori]:
+        r = y + dr
+        c = x + dc
+        if 0 <= r < BOARD_ROWS and 0 <= c < BOARD_COLS:
+            out[r, c] = 1
+    full_rows = out.all(axis=1)
+    n_lines = int(full_rows.sum())
+    if n_lines > 0:
+        cleared = np.zeros_like(out)
+        cleared[n_lines:] = out[~full_rows]
+        out = cleared
+    return out, n_lines
+
+
+def _extract_waypoints(
+    parent: dict[tuple[int, int, int], tuple[int, int, int] | None],
+    goal: tuple[int, int, int],
+) -> tuple[tuple[int, int, int], ...]:
+    """Reconstruct compressed waypoints (direction-change / tuck points) from spawn to goal."""
+    full_path: list[tuple[int, int, int]] = []
+    cur: tuple[int, int, int] | None = goal
+    while cur is not None:
+        full_path.append(cur)
+        cur = parent[cur]
+    full_path.reverse()
+    if len(full_path) <= 2:
+        return tuple(full_path[1:])
+
+    # Keep only points where movement changes between horizontal/rot and vertical drop
+    # so the closed-loop executor smoothly drops, tucks, and rotates without stalling.
+    waypoints: list[tuple[int, int, int]] = []
+    for i in range(1, len(full_path) - 1):
+        px, py, pori = full_path[i - 1]
+        cx, cy, cori = full_path[i]
+        nx, ny, nori = full_path[i + 1]
+        prev_is_drop = py != cy and px == cx and pori == cori
+        next_is_drop = cy != ny and cx == nx and cori == nori
+        if prev_is_drop != next_is_drop:
+            waypoints.append((cx, cy, cori))
+    waypoints.append(full_path[-1])
+    return tuple(waypoints)
+
+
+def enumerate_placements(
+    board: np.ndarray,
+    spawn_ori: int,
+    *,
+    spawn_x: int = 5,
+    spawn_y: int = 0,
+    max_moves_per_drop: int | None = None,
+) -> list[Placement]:
+    """Enumerate all reachable landing placements via BFS (supports tucks and spins).
+
+    Args:
+        board: (20, 10) binary uint8 board (0=empty, 1=occupied).
+        spawn_ori: NES orientation index (0..18) of the active piece.
+        spawn_x: Spawn column (default 5).
+        spawn_y: Spawn row (default 0).
+        max_moves_per_drop: Optional horizontal/rotation moves allowed per row of gravity
+            drop (e.g. `gravity_frames // 2` under tap-release). None disables gravity
+            pruning (full geometric reachability).
+    """
+    start = (spawn_x, spawn_y, spawn_ori)
+    if not is_valid_pose(board, spawn_x, spawn_y, spawn_ori):
+        return []
+
+    parent: dict[tuple[int, int, int], tuple[int, int, int] | None] = {start: None}
+    # Track minimum lateral/rotation moves used to reach each (x, y, ori)
+    lateral_cost: dict[tuple[int, int, int], int] = {start: 0}
+    queue: deque[tuple[int, int, int]] = deque([start])
+    landings: list[tuple[int, int, int]] = []
+
+    while queue:
+        x, y, ori = queue.popleft()
+        lat = lateral_cost[(x, y, ori)]
+
+        can_drop = is_valid_pose(board, x, y + 1, ori)
+        if not can_drop:
+            landings.append((x, y, ori))
+
+        # 1. Expand horizontal and rotation moves BEFORE dropping so normal placements
+        #    align at the top first and only slide at lower y for genuine tucks/spins.
+        can_move_laterally = True
+        if max_moves_per_drop is not None:
+            budget = (y - spawn_y + 1) * max_moves_per_drop
+            can_move_laterally = (lat + 1) <= budget
+
+        if can_move_laterally:
+            neighbors = (
+                (x - 1, y, ori),
+                (x + 1, y, ori),
+                (x, y, ROTATE_A[ori]),
+                (x, y, ROTATE_B[ori]),
+            )
+            for nx, ny, nori in neighbors:
+                if nori == ori and nx == x:
+                    continue
+                nxt = (nx, ny, nori)
+                if nxt not in parent and is_valid_pose(board, nx, ny, nori):
+                    parent[nxt] = (x, y, ori)
+                    lateral_cost[nxt] = lat + 1
+                    queue.append(nxt)
+
+        # 2. Gravity / soft-drop transition (advances y without consuming lateral budget).
+        if can_drop:
+            nxt = (x, y + 1, ori)
+            if nxt not in parent:
+                parent[nxt] = (x, y, ori)
+                lateral_cost[nxt] = lat
+                queue.append(nxt)
+
+    # Deduplicate resulting afterstates, keeping shortest waypoint path.
+    unique: dict[tuple[bytes, int], Placement] = {}
+    for x, y, ori in landings:
+        after_board, lines = apply_placement(board, x, y, ori)
+        key = (after_board.tobytes(), lines)
+        if key not in unique:
+            unique[key] = Placement(
+                board=after_board,
+                lines_cleared=lines,
+                target_x=x,
+                target_y=y,
+                target_ori=ori,
+                waypoints=_extract_waypoints(parent, (x, y, ori)),
+            )
+
+    return list(unique.values())
+
+
+class TetrisPlacementEnv:
+    """High-level placement environment wrapping real NES Tetris via closed-loop execution."""
+
+    def __init__(
+        self,
+        level: int = 9,
+        *,
+        line_weight: float = 1.0,
+        survival_bonus: float = 0.1,
+        game_over_penalty: float = 5.0,
+        render_mode: str | None = None,
+        max_pieces: int = 1_000,
+    ):
+        self.level = level
+        self.line_weight = line_weight
+        self.survival_bonus = survival_bonus
+        self.game_over_penalty = game_over_penalty
+        self.max_pieces = max_pieces
+        self.env = Tetris.make_env(
+            level=level,
+            reward_mode="lines",
+            frame_skip=2,
+            tap_release=True,
+            copy_screen=False,
+            render_mode=render_mode,
+        )
+        self._base = self.env.unwrapped
+        self._render = render_mode == "human"
+        self._max_moves_per_drop = max(1, gravity_frames_for_level(level) // 2)
+        self._pieces_placed = 0
+        self._total_lines = 0
+        self._total_score = 0
+
+    def _binary_board(self) -> np.ndarray:
+        return (self._base._board != _EMPTY_TILE).astype(np.uint8)
+
+    def _piece_state(self) -> tuple[int, int, int, int]:
+        """Return (x, y, ori, play_state) directly from NES RAM."""
+        ram = self._base.ram
+        return (
+            int(ram[0x0060]),
+            int(ram[0x0061]),
+            int(ram[0x0042]),
+            int(ram[0x0048]),
+        )
+
+    def _next_piece_type(self) -> int:
+        next_ori = int(self._base.ram[0x00BF])
+        if 0 <= next_ori < len(ORIENTATION_TO_PIECE_TYPE):
+            return ORIENTATION_TO_PIECE_TYPE[next_ori]
+        return 0
+
+    def _step_nes(self, action: int) -> tuple[bool, dict]:
+        if self._render:
+            self.env.render()
+        _, _, terminated, _, info = self.env.step(action)
+        return bool(terminated), info
+
+    def _wait_for_active_piece(self, max_steps: int = 60) -> tuple[bool, dict]:
+        """Advance NOOP frames until play_state == 1 (new piece controllable) or game over."""
+        info: dict = {}
+        for _ in range(max_steps):
+            if int(self._base.ram[0x0048]) == 1:
+                return False, info
+            terminated, info = self._step_nes(_ACT_NOOP)
+            if terminated:
+                return True, info
+        return bool(self._base._is_game_over), info
+
+    def reset(self, seed: int | None = None) -> tuple[np.ndarray, int, list[Placement]]:
+        """Reset NES Tetris and return `(board, next_piece_type, legal_placements)`."""
+        self.env.reset(seed=seed)
+        self._pieces_placed = 0
+        self._total_lines = 0
+        self._total_score = 0
+        self._wait_for_active_piece()
+        return self.get_state()
+
+    def get_state(self) -> tuple[np.ndarray, int, list[Placement]]:
+        """Return `(binary_board, next_piece_type, legal_placements)` for current active piece."""
+        board = self._binary_board()
+        x, y, ori, _ = self._piece_state()
+        next_type = self._next_piece_type()
+        placements = enumerate_placements(
+            board,
+            ori,
+            spawn_x=x,
+            spawn_y=y,
+            max_moves_per_drop=self._max_moves_per_drop,
+        )
+        return board, next_type, placements
+
+    @staticmethod
+    def _choose_rotation_action(cur_ori: int, target_ori: int) -> int:
+        if ROTATE_A[cur_ori] == target_ori:
+            return _ACT_A
+        if ROTATE_B[cur_ori] == target_ori:
+            return _ACT_B
+        return _ACT_A
+
+    def step(
+        self, placement: Placement
+    ) -> tuple[np.ndarray, int, list[Placement], float, bool, bool, dict]:
+        """Execute `placement` closed-loop on NES Tetris until piece locks and next piece spawns."""
+        prev_lines = int(self._base._number_of_lines)
+        wp_idx = 0
+        waypoints = placement.waypoints
+        terminated = False
+        info: dict = {}
+
+        # Closed-loop waypoint follower while current piece is active (play_state == 1).
+        for _ in range(300):
+            x, y, ori, play_state = self._piece_state()
+            if play_state != 1:
+                break
+
+            # Advance past already-satisfied waypoints
+            while wp_idx < len(waypoints):
+                wx, wy, wori = waypoints[wp_idx]
+                if x == wx and ori == wori and y >= wy:
+                    wp_idx += 1
+                else:
+                    break
+
+            if wp_idx < len(waypoints):
+                wx, wy, wori = waypoints[wp_idx]
+                if ori != wori:
+                    action = self._choose_rotation_action(ori, wori)
+                elif x < wx:
+                    action = _ACT_RIGHT
+                elif x > wx:
+                    action = _ACT_LEFT
+                elif y < wy:
+                    action = _ACT_DOWN
+                else:
+                    action = _ACT_DOWN
+            else:
+                # Final pose reached: soft-drop to lock.
+                action = _ACT_DOWN
+
+            terminated, info = self._step_nes(action)
+            if terminated:
+                break
+
+        # Advance through lock / line-clear animation until next piece is controllable.
+        if not terminated:
+            terminated, wait_info = self._wait_for_active_piece()
+            if wait_info:
+                info = wait_info
+
+        new_lines = int(self._base._number_of_lines)
+        d_lines = max(0, new_lines - prev_lines)
+        self._pieces_placed += 1
+        self._total_lines = new_lines
+        self._total_score = int(self._base._score)
+
+        truncated = (not terminated) and (self._pieces_placed >= self.max_pieces)
+
+        reward = self.survival_bonus + self.line_weight * float(d_lines**2)
+        if terminated:
+            reward -= self.game_over_penalty
+
+        if terminated or truncated:
+            board = self._binary_board()
+            next_type = self._next_piece_type()
+            next_placements: list[Placement] = []
+        else:
+            board, next_type, next_placements = self.get_state()
+            if not next_placements:
+                # Spawn collision / unreachable top-out.
+                terminated = True
+                reward -= self.game_over_penalty
+
+        step_info = {
+            "lines": self._total_lines,
+            "d_lines": d_lines,
+            "score": self._total_score,
+            "pieces": self._pieces_placed,
+            "actual_board": board,
+            **info,
+        }
+        return (
+            board,
+            next_type,
+            next_placements,
+            reward,
+            terminated,
+            truncated,
+            step_info,
+        )
+
+    def close(self) -> None:
+        self.env.close()

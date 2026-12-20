@@ -288,11 +288,18 @@ class Experiment:
         max_steps: int,
         render=False,
         seed: int | None = None,
+        exploration_factor: float = 0.0,
     ) -> "ExperimentResults":
         results: list[EpisodeResults] = []
         for episode in range(total_episodes):
             ep_seed = None if seed is None else seed + episode
-            result = self.solve_episode(agent, max_steps, render=render, seed=ep_seed)
+            result = self.solve_episode(
+                agent,
+                max_steps,
+                exploration_factor=exploration_factor,
+                render=render,
+                seed=ep_seed,
+            )
             results.append(result)
         return ExperimentResults(self, results)
 
