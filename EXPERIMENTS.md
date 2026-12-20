@@ -392,3 +392,53 @@ Aplicadas sobre el código base (no activas en `task-25`, que ya corría con la 
 2. **`survival_v3` > `survival_v4`:** subir `Δholes` a `-0.5` y bajar `row_potential` a `2.0` (`v4`) **resucitó el *reward hack* del pilar central** (`B 69% + A 30%`, `10.8` locks). `v3` mantuvo el tablero abierto y sacó **`2` líneas en `4.15m`**.
 3. **Por qué la política de PPO seguía casi aleatoria (`ent=1.68–1.71`):** `ent_coef=0.02` + solo `120` updates con `lr` decayendo a `0` no alcanzó a bajar la entropía desde `log(6)=1.79`.
 4. **Siguiente experimento recomendado:** `PPOAgent` sobre **`survival_v3`** con **`ent_coef=0.005–0.01`**, **`total_timesteps=1_000_000`** (`~31 min` con `nature` en `mps`, o probar `arch=impala` en PPO aprovechando que ahora solo actualiza cada `1024` pasos).
+
+## Auditoría y limpieza de código (post-Exp. 10)
+
+**Fecha:** 2026-12-20
+
+Revisión completa de los bucles de entrenamiento, reward shaping, agentes y chequeos estáticos antes de escalar a corridas de `1M` pasos.
+
+### Hallazgos corregidos
+
+1. **PPO entrenaba sobre pasos dummy de *autoreset* y no hacía bootstrap en truncaciones (`train_ppo.py`, `rl/agents/ppo_agent.py`):**
+   - Con `AutoresetMode.NEXT_STEP`, el paso posterior a cada fin de episodio guardaba la observación terminal `s_T` con una acción ignorada y propagaba `γ·V(s'_0) - V(s_T)` hacia `s_T` en GAE.
+   - Ahora se mantiene `valid_buf` (y `active_mask`) para excluir esos pasos de `global_steps`, `push_obs_batch()`, `act_batch()`, GAE y minibatches; verificado en smoke test (`eps=2` → `steps=126` de `128`).
+   - Al truncar por `TimeLimit`, se agrega `γ·V(s_T)` directamente a `rewards_buf` sin alterar `ep_returns`, manteniendo `dones=1.0` para cortar GAE entre episodios.
+2. **Recompensa `survival_v1`–`v4` fragmentada durante la animación de borrado de línea (`rl/environments/tetris.py`):**
+   - Verificado en vivo (2 líneas con pieza `O`, `frame_skip=1`): antes, `survival_v3` emitía `+3.20` en `t=38` (lock), **`-3.80` en `t=41`** y **`-3.80` en `t=42`** (bonos de lock falsos + caída de `row_potential` mientras la NES borraba filas) y `+40.00` recién en `t=59` (**18 frames después**).
+   - Se unificaron `survival_v1`–`v4` en `SurvivalRewardConfig` + `_compute_survival_reward()`: al detectar filas llenas se calcula todo sobre el tablero ya despejado, se acredita `lock_bonus + line_weight * n_full²` **atómicamente en `t=38`** y se ignoran los frames intermedios hasta que `number_of_lines` refleja `_pending_lines` (verificado en `v2`: `41.5`, `v3`: `35.2`, `v4`: `57.94`, `pending_end=0`).
+3. **Aclaración sobre `kl=0.0000` en Exp. 9–10 (`train_ppo.py`, `rl/agents/ppo_agent.py`):**
+   - En el checkpoint `Tetris-PPO-nature-survival_v3-...-final.pt`, la norma de `actor.weight` subió de `0.0245` (init ortogonal `std=0.01`) a **`0.5394`** (`22×`): **PPO sí actualizó los pesos**.
+   - El `kl=1.9e-6` y `clipfrac=0.0` reportados provenían solo de `last_stats` (update `120/120`), cuando el *decay* lineal había bajado `lr` a `2.08e-6` (`0.83%` de `2.5e-4`). Ahora se guarda `stats_history` completo (con `update` y `lr`) en el JSONL.
+4. **Correcciones adicionales y refactor:**
+   - `rl/agents/vision.py`: helper compartido (`FrameStackState` con `peek_obs_batch`, `preprocess_frame`, `ImpalaConvSequence`, `select_device`, `extract_n_actions`, `to_normalized_tensor`).
+   - `PPOAgent`: firma `update_policy(..., truncated=False)` compatible con `Agent`, `bootstrap_values()` público (sin acceder a atributos privados desde `train_ppo.py`) y `solve_condition` aplicado en episodios de entrenamiento.
+   - `DeepQAgent`: `pick_actions(..., active_mask=...)` evita inferencia en envs inactivos/exploratorios, `_last_frame`/`_last_frames` se validan por identidad y se invalidan tras consumirse, `update_policy()` hace narrowing de `replay_buffer` y `loss_history` pasa a acumulador escalar (`mean_loss`).
+   - `Experiment` / CLIs: `ExperimentResults([])` ya no falla con `IndexError`; `test()` usa `seed=args.seed + 1000` en `main.py` y `train_ppo.py` para evaluaciones reproducibles; `train_ppo.py` expone `--gamma`, `--gae-lambda` y `--max-grad-norm`; `QAgent` enmascara `done=True`.
+   - Limpieza: eliminados `tetris.py` legado de raíz y `notebooks/pytorch.ipynb`, y corregidos `rl/environments/__init__.py` y `environment.py`.
+   - Verificación: `ruff check .` y `ty check .` sin errores en todo el repositorio.
+
+### Segunda pasada de auditoría y limpieza (post-Exp. 10)
+
+1. **`NaN` en normalización de ventajas de PPO (`rl/agents/ppo_agent.py`):**
+   - Con `valid_mask`, un último minibatch podía quedar con tamaño `1` (`batch_size % minibatch_size == 1`), donde `tensor.std()` (default `correction=1`) devuelve `NaN` y rompe `Categorical(logits=...)`.
+   - Se movió la normalización al rollout válido completo usando `std(correction=0) + 1e-8` y fallback a `zeros_like` si `batch_size == 1`. Verificado con `5` válidos / `minibatch_size=4` y `1` válido (sin `NaN`).
+2. **Validación y estado de checkpoints (`rl/agents/vision.py`, `rl/agents/deep_q_agent.py`, `rl/agents/ppo_agent.py`):**
+   - Helper compartido `validate_checkpoint_config(payload, expected)` llamado en `load()` para fallar rápido ante incompatibilidades de `arch`, `n_actions`, `frame_stack`, `use_roi` o `include_next_piece` (compatibilidad retroactiva verificada con checkpoints previos de `runs/`).
+   - `DeepQAgent.save()`/`load()` ahora persiste y restaura `loss_stats` (`last_loss`, `_loss_sum`, `_loss_count`) cuando `include_optimizer=True`.
+3. **Edge case de muestreo en `MultiEnvReplayBuffer` (`rl/agents/deep_q_agent.py`):**
+   - Se agregó `MultiEnvReplayBuffer.sampleable_count()` y se exige `sampleable_count() > 0` antes de llamar `_optimize_step()` en `update_policy()` y `update_policy_batch()`.
+4. **Impacto en arranque de workers (`rl/experiment.py`, `rl/environments/tetris.py`, `rl/environments/environment.py`):**
+   - `matplotlib.pyplot` y `seaborn` pasaron a importación diferida dentro de `ExperimentResults.plot_metric_evolution()`.
+   - `EpisodeResults` se importa bajo `if TYPE_CHECKING:` en `environment.py` y `tetris.py`, evitando arrastrar `rl.experiment` en cada worker (`spawn`) de `AsyncVectorEnv`.
+   - Medido: `import rl.experiment` costaba **`4.25s` en el padre + `~3.5–3.75s` por worker**; tras el cambio, el import frío de `rl.environments.Tetris` bajó a **`0.066s`** (`matplotlib`/`seaborn` sin cargar) y `make_vector_env(8) + reset(seed=42)` completó en **`2.72s`**.
+5. **Limpieza y reducción de duplicación (`rl/experiment.py`, `rl/agents/vision.py`, `rl/agents/deep_q_agent.py`, `rl/environments/tetris.py`, `main.py`, `train_ppo.py`):**
+   - Extraído `VectorEpisodeTracker` en `rl/experiment.py` (con `time.perf_counter()` en lugar de `time.time()`), reutilizado por `Experiment.train_vectorized()` y `train_ppo.py`.
+   - Constantes compartidas `OBS_SIZE`/`OBS_SHAPE` en `rl/agents/vision.py`, `_EMPTY_TILE = 239` en `rl/environments/tetris.py`, `_build_nature_conv()` compartido entre `QNetwork` y `DuelingQNetwork`, y `disable_env_checker=not inner_copy_screen` en `Tetris.make_env()`.
+   - `main.py` y `train_ppo.py` cierran el entorno individual durante el entrenamiento vectorizado y lo reabren solo para `test()`.
+   - Verificado: `ruff format --check`, `ruff check`, `ty check` y smoke tests de `main.py` (`num_envs=2`) y `train_ppo.py` (`num_envs=2`) en limpio.
+6. **Notas de comportamiento verificadas (no son bugs de entrenamiento):**
+   - **Aperturas de NES Tetris (`17 / 49` pares `(current_piece, next_piece)`):** al aislar frame por frame en `_did_reset()`, NES Tetris elige **ambas** piezas iniciales en un solo frame (`f=3`) desde el LFSR `0x0017:0x0019` (correlación nativa de 1 paso). Incluso re-sembrando `0x0017:0x0019` en cada frame o variando el número de frames previos persiste `17 / 49`; no se altera el RNG del juego. `_did_reset()` se simplificó a llamar `_set_seed()` una sola vez antes del loop de 14 frames.
+   - `experiment.test()` en `main.py` y `train_ppo.py` evalúa los pesos finales en memoria (`final.pt`), no `best.pt`.
+   - `PPOAgent.pick_action(state, exploration_factor)` hace muestreo estocástico puro de `Categorical(logits)` para cualquier `exploration_factor > 0` (no ε-greedy).

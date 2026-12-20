@@ -1,12 +1,72 @@
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 import gymnasium as gym
 import numpy as np
 from gym_tetris import TetrisEnv as BaseTetrisEnv
 from gym_tetris import actions
 from nes_py.wrappers import JoypadSpace
 
-from rl.experiment import EpisodeResults
-
 from .environment import Environment
+
+if TYPE_CHECKING:
+    from rl.experiment import EpisodeResults
+
+_EMPTY_TILE = 239
+
+
+@dataclass(frozen=True)
+class SurvivalRewardConfig:
+    """Weights defining a RAM-based shaped Tetris reward variant."""
+
+    line_weight: float
+    game_over_penalty: float
+    lock_bonus: float = 0.0
+    time_penalty: float = 0.0
+    score_weight: float = 0.0
+    score_cap: float = 0.0
+    agg_height_weight: float = 0.0
+    holes_weight: float = 0.0
+    bumpiness_weight: float = 0.0
+    row_potential_weight: float = 0.0
+
+
+SURVIVAL_REWARD_CONFIGS: dict[str, SurvivalRewardConfig] = {
+    "survival_v1": SurvivalRewardConfig(
+        line_weight=5.0,
+        game_over_penalty=5.0,
+        time_penalty=-0.001,
+        score_weight=0.01,
+        score_cap=1.0,
+        agg_height_weight=0.05,
+        holes_weight=0.5,
+        bumpiness_weight=0.1,
+    ),
+    "survival_v2": SurvivalRewardConfig(
+        line_weight=10.0,
+        game_over_penalty=10.0,
+        lock_bonus=0.5,
+        agg_height_weight=0.05,
+        holes_weight=0.5,
+        bumpiness_weight=0.05,
+    ),
+    "survival_v3": SurvivalRewardConfig(
+        line_weight=10.0,
+        game_over_penalty=5.0,
+        lock_bonus=0.2,
+        holes_weight=0.3,
+        bumpiness_weight=0.03,
+        row_potential_weight=4.0,
+    ),
+    "survival_v4": SurvivalRewardConfig(
+        line_weight=15.0,
+        game_over_penalty=5.0,
+        lock_bonus=0.3,
+        holes_weight=0.5,
+        bumpiness_weight=0.05,
+        row_potential_weight=2.0,
+    ),
+}
 
 _JOYPAD_BUTTON_MAP = {
     "right": 0b10000000,
@@ -77,7 +137,7 @@ REWARD_MODES: dict[str, dict[str, bool]] = {
 
 def _board_metrics(board: np.ndarray) -> tuple[int, int, int]:
     """Return (aggregate_height, holes, bumpiness) for a 20x10 Tetris board."""
-    occupied = board != 239
+    occupied = board != _EMPTY_TILE
     rows, cols = occupied.shape
     heights = np.zeros(cols, dtype=np.int32)
     holes = 0
@@ -94,7 +154,7 @@ def _board_metrics(board: np.ndarray) -> tuple[int, int, int]:
 
 def _row_completion_potential(board: np.ndarray) -> float:
     """Return sum of squared row fill ratios to reward concentrating blocks in the same rows."""
-    counts = (board != 239).sum(axis=1).astype(np.float32)
+    counts = (board != _EMPTY_TILE).sum(axis=1).astype(np.float32)
     return float(np.sum((counts / 10.0) ** 2))
 
 
@@ -116,6 +176,7 @@ class TetrisGymEnv(BaseTetrisEnv):
         self._current_holes = 0
         self._current_bumpiness = 0
         self._current_row_potential = 0.0
+        self._pending_lines = 0
         self._prev_board: np.ndarray | None = None
         super().__init__(*args, render_mode=render_mode, **kwargs)
 
@@ -162,8 +223,8 @@ class TetrisGymEnv(BaseTetrisEnv):
     def _did_reset(self) -> None:
         """Refresh Tetris RNG seed and advance past start transition after reset."""
         self._seed = self._sample_seed()
+        self._set_seed()
         for _ in range(14):
-            self._set_seed()
             self._frame_advance(_JOYPAD_BUTTON_MAP["start"])
 
         self._current_score = 0
@@ -173,6 +234,7 @@ class TetrisGymEnv(BaseTetrisEnv):
         self._current_holes = 0
         self._current_bumpiness = 0
         self._current_row_potential = 0.0
+        self._pending_lines = 0
         self._prev_board = None
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
@@ -193,156 +255,74 @@ class TetrisGymEnv(BaseTetrisEnv):
             return frame.copy()
         return frame
 
-    def _get_reward_survival_v1(self) -> float:
-        """Shape reward using board deltas (holes, bumpiness, height), lines, and time pressure."""
-        score = int(self._score)
-        lines = int(self._number_of_lines)
-        height = int(self._board_height)
-        board = self._board
-
-        if self._prev_board is not None and np.array_equal(board, self._prev_board):
-            agg_height = self._current_agg_height
-            holes = self._current_holes
-            bumpiness = self._current_bumpiness
-        else:
-            agg_height, holes, bumpiness = _board_metrics(board)
-            self._prev_board = board
-
-        d_lines = lines - self._current_lines
-        d_score = score - self._current_score
-        d_agg_height = agg_height - self._current_agg_height
-        d_holes = holes - self._current_holes
-        d_bumpiness = bumpiness - self._current_bumpiness
-
-        reward = -0.001
-        if d_lines > 0:
-            reward += float(d_lines**2) * 5.0
-        if d_score > 0:
-            reward += min(d_score * 0.01, 1.0)
-        if d_agg_height != 0 or d_holes != 0 or d_bumpiness != 0:
-            reward -= 0.05 * d_agg_height
-            reward -= 0.5 * d_holes
-            reward -= 0.1 * d_bumpiness
-        if self._is_game_over:
-            reward -= 5.0
-
-        self._current_score = score
-        self._current_lines = lines
-        self._current_height = height
-        self._current_agg_height = agg_height
-        self._current_holes = holes
-        self._current_bumpiness = bumpiness
-        return reward
-
-    def _get_reward_survival_v2(self) -> float:
-        """Reward safe piece locks and lines while avoiding both stalling and fast suicide."""
+    def _compute_survival_reward(self, cfg: SurvivalRewardConfig) -> float:
+        """Compute shaped reward atomically on piece locks, avoiding line-clear animation artifacts."""
         score = int(self._score)
         lines = int(self._number_of_lines)
         height = int(self._board_height)
         board = self._board
         is_init = self._prev_board is None
-        board_changed = is_init or not np.array_equal(board, self._prev_board)
 
-        reward = 0.0
+        reward = cfg.time_penalty
         d_lines = lines - self._current_lines
+        if d_lines > 0:
+            uncounted_lines = max(0, d_lines - self._pending_lines)
+            self._pending_lines = max(0, self._pending_lines - d_lines)
+            if uncounted_lines > 0:
+                reward += float(uncounted_lines**2) * cfg.line_weight
+
+        if cfg.score_weight > 0.0:
+            d_score = score - self._current_score
+            if d_score > 0:
+                reward += min(d_score * cfg.score_weight, cfg.score_cap)
+
+        # Ignore intermediate NES row-clear animation frames until number_of_lines updates.
+        board_changed = self._pending_lines == 0 and (
+            is_init or not np.array_equal(board, self._prev_board)
+        )
         if board_changed:
-            agg_height, holes, bumpiness = _board_metrics(board)
+            full_rows = (board != _EMPTY_TILE).all(axis=1)
+            n_full = int(full_rows.sum())
+            if n_full > 0:
+                cleared_board = np.vstack(
+                    [
+                        np.full(
+                            (n_full, board.shape[1]), _EMPTY_TILE, dtype=board.dtype
+                        ),
+                        board[~full_rows],
+                    ]
+                )
+            else:
+                cleared_board = board
+
+            agg_height, holes, bumpiness = _board_metrics(cleared_board)
+            row_potential = (
+                _row_completion_potential(cleared_board)
+                if cfg.row_potential_weight != 0.0
+                else 0.0
+            )
             if not is_init:
                 d_agg_height = agg_height - self._current_agg_height
                 d_holes = holes - self._current_holes
                 d_bumpiness = bumpiness - self._current_bumpiness
-                reward += 0.5
-                reward -= 0.05 * d_agg_height
-                reward -= 0.5 * d_holes
-                reward -= 0.05 * d_bumpiness
-
-            self._prev_board = board
-            self._current_agg_height = agg_height
-            self._current_holes = holes
-            self._current_bumpiness = bumpiness
-
-        if d_lines > 0:
-            reward += float(d_lines**2) * 10.0
-        if self._is_game_over:
-            reward -= 10.0
-
-        self._current_score = score
-        self._current_lines = lines
-        self._current_height = height
-        return reward
-
-    def _get_reward_survival_v3(self) -> float:
-        """Reward horizontal row completion and safe locks so filling rows beats vertical stacking."""
-        score = int(self._score)
-        lines = int(self._number_of_lines)
-        height = int(self._board_height)
-        board = self._board
-        is_init = self._prev_board is None
-        board_changed = is_init or not np.array_equal(board, self._prev_board)
-
-        reward = 0.0
-        d_lines = lines - self._current_lines
-        if board_changed:
-            agg_height, holes, bumpiness = _board_metrics(board)
-            row_potential = _row_completion_potential(board)
-            if not is_init:
                 d_row_potential = row_potential - self._current_row_potential
-                d_holes = holes - self._current_holes
-                d_bumpiness = bumpiness - self._current_bumpiness
-                reward += 0.2
-                reward += 4.0 * d_row_potential
-                reward -= 0.3 * d_holes
-                reward -= 0.03 * d_bumpiness
+                reward += cfg.lock_bonus
+                reward += cfg.row_potential_weight * d_row_potential
+                reward -= cfg.agg_height_weight * d_agg_height
+                reward -= cfg.holes_weight * d_holes
+                reward -= cfg.bumpiness_weight * d_bumpiness
+                if n_full > 0:
+                    reward += float(n_full**2) * cfg.line_weight
+                    self._pending_lines += n_full
 
-            self._prev_board = board
+            self._prev_board = cleared_board
             self._current_agg_height = agg_height
             self._current_holes = holes
             self._current_bumpiness = bumpiness
             self._current_row_potential = row_potential
 
-        if d_lines > 0:
-            reward += float(d_lines**2) * 10.0
         if self._is_game_over:
-            reward -= 5.0
-
-        self._current_score = score
-        self._current_lines = lines
-        self._current_height = height
-        return reward
-
-    def _get_reward_survival_v4(self) -> float:
-        """Balance horizontal row completion with stronger hole avoidance and bigger line bonuses."""
-        score = int(self._score)
-        lines = int(self._number_of_lines)
-        height = int(self._board_height)
-        board = self._board
-        is_init = self._prev_board is None
-        board_changed = is_init or not np.array_equal(board, self._prev_board)
-
-        reward = 0.0
-        d_lines = lines - self._current_lines
-        if board_changed:
-            agg_height, holes, bumpiness = _board_metrics(board)
-            row_potential = _row_completion_potential(board)
-            if not is_init:
-                d_row_potential = row_potential - self._current_row_potential
-                d_holes = holes - self._current_holes
-                d_bumpiness = bumpiness - self._current_bumpiness
-                reward += 0.3
-                reward += 2.0 * d_row_potential
-                reward -= 0.5 * d_holes
-                reward -= 0.05 * d_bumpiness
-
-            self._prev_board = board
-            self._current_agg_height = agg_height
-            self._current_holes = holes
-            self._current_bumpiness = bumpiness
-            self._current_row_potential = row_potential
-
-        if d_lines > 0:
-            reward += float(d_lines**2) * 15.0
-        if self._is_game_over:
-            reward -= 5.0
+            reward -= cfg.game_over_penalty
 
         self._current_score = score
         self._current_lines = lines
@@ -358,15 +338,11 @@ class TetrisGymEnv(BaseTetrisEnv):
 
     def _get_reward(self) -> float:
         """Return the reward for the current step according to reward_mode."""
-        custom_rewards = {
-            "survival_v1": self._get_reward_survival_v1,
-            "survival_v2": self._get_reward_survival_v2,
-            "survival_v3": self._get_reward_survival_v3,
-            "survival_v4": self._get_reward_survival_v4,
-            "custom": self._get_custom_reward,
-        }
-        if self._reward_mode in custom_rewards:
-            return custom_rewards[self._reward_mode]()
+        cfg = SURVIVAL_REWARD_CONFIGS.get(self._reward_mode)
+        if cfg is not None:
+            return self._compute_survival_reward(cfg)
+        if self._reward_mode == "custom":
+            return self._get_custom_reward()
         return super()._get_reward()
 
 
@@ -412,22 +388,28 @@ class FrameSkip(gym.Wrapper):
 class Tetris(Environment):
     @staticmethod
     def make_env(
+        *,
         level: int = 18,
         reward_mode: str = "lines_height",
         frame_skip: int = 1,
         copy_screen: bool = True,
         render_mode: str | None = None,
+        **kwargs,
     ):
+        if kwargs:
+            unexpected = ", ".join(sorted(kwargs))
+            raise TypeError(f"Unexpected keyword arguments: {unexpected}")
         if reward_mode not in REWARD_MODES:
             valid = ", ".join(sorted(REWARD_MODES))
             raise ValueError(f"Unknown reward_mode {reward_mode!r}. Valid: {valid}")
+        inner_copy_screen = copy_screen and frame_skip == 1
         env = gym.make(
             "TetrisA-v4",
             level=level,
             reward_mode=reward_mode,
-            copy_screen=copy_screen and frame_skip == 1,
+            copy_screen=inner_copy_screen,
             render_mode=render_mode,
-            disable_env_checker=copy_screen and frame_skip > 1,
+            disable_env_checker=not inner_copy_screen,
             **REWARD_MODES[reward_mode],
         )
         env = JoypadSpace(env, actions.SIMPLE_MOVEMENT)
@@ -467,5 +449,5 @@ class Tetris(Environment):
         )
 
     @staticmethod
-    def solve_condition(_: EpisodeResults):
+    def solve_condition(result: "EpisodeResults") -> bool | None:
         return None

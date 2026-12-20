@@ -10,7 +10,7 @@ class RandomAgent(Agent):
     def reset_episode(self) -> None:
         pass
 
-    def pick_action(self, current_state, exploration_factor=0):
+    def pick_action(self, state, exploration_factor=0):
         action = self.action_space.sample()
         return action
 

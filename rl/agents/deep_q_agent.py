@@ -6,47 +6,28 @@ import numpy as np
 import torch
 from torch import nn
 
-from .agent import Agent, find_dimension
-
-BOARD_ROI = (48, 208, 96, 176)  # (y0, y1, x0, x1): 20x10 tiles of 8x8 px
-NEXT_PIECE_ROI = (112, 144, 192, 224)  # (y0, y1, x0, x1): 4x4 tiles next box
-
-
-def _select_device(device: str | None = None) -> torch.device:
-    if device is not None:
-        return torch.device(device)
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
+from .agent import Agent
+from .vision import (
+    OBS_SHAPE,
+    FrameStackState,
+    ImpalaConvSequence,
+    extract_n_actions,
+    select_device,
+    to_normalized_tensor,
+    validate_checkpoint_config,
+)
 
 
-def _rgb_to_gray(frame: np.ndarray) -> np.ndarray:
-    """Convert an RGB uint8 frame to uint8 grayscale using integer fixed-point math."""
-    return (
-        (
-            frame[:, :, 0].astype(np.uint16) * 77
-            + frame[:, :, 1].astype(np.uint16) * 150
-            + frame[:, :, 2].astype(np.uint16) * 29
-        )
-        >> 8
-    ).astype(np.uint8)
-
-
-_RESIZE_INDEX_CACHE: dict[tuple[int, int, int, int], tuple[np.ndarray, np.ndarray]] = {}
-
-
-def _resize_gray(gray: np.ndarray, size: tuple[int, int]) -> np.ndarray:
-    """Fast nearest-neighbor resize for 2D uint8 arrays with cached index tables."""
-    src_h, src_w = gray.shape
-    dst_h, dst_w = size
-    key = (src_h, src_w, dst_h, dst_w)
-    indices = _RESIZE_INDEX_CACHE.get(key)
-    if indices is None:
-        row_idx = (np.arange(dst_h) * src_h // dst_h).astype(np.intp)
-        col_idx = (np.arange(dst_w) * src_w // dst_w).astype(np.intp)
-        indices = (row_idx[:, None], col_idx[None, :])
-        _RESIZE_INDEX_CACHE[key] = indices
-    return gray[indices]
+def _build_nature_conv(in_channels: int) -> nn.Sequential:
+    """Build the Nature DQN convolutional trunk for 84x84 inputs."""
+    return nn.Sequential(
+        nn.Conv2d(in_channels, 32, kernel_size=8, stride=4),
+        nn.ReLU(),
+        nn.Conv2d(32, 64, kernel_size=4, stride=2),
+        nn.ReLU(),
+        nn.Conv2d(64, 64, kernel_size=3, stride=1),
+        nn.ReLU(),
+    )
 
 
 class QNetwork(nn.Module):
@@ -54,14 +35,7 @@ class QNetwork(nn.Module):
 
     def __init__(self, n_actions: int, in_channels: int = 4):
         super().__init__()
-        self.conv = nn.Sequential(
-            nn.Conv2d(in_channels, 32, kernel_size=8, stride=4),
-            nn.ReLU(),
-            nn.Conv2d(32, 64, kernel_size=4, stride=2),
-            nn.ReLU(),
-            nn.Conv2d(64, 64, kernel_size=3, stride=1),
-            nn.ReLU(),
-        )
+        self.conv = _build_nature_conv(in_channels)
         self.head = nn.Sequential(
             nn.Linear(64 * 7 * 7, 512),
             nn.ReLU(),
@@ -78,14 +52,7 @@ class DuelingQNetwork(nn.Module):
 
     def __init__(self, n_actions: int, in_channels: int = 4):
         super().__init__()
-        self.conv = nn.Sequential(
-            nn.Conv2d(in_channels, 32, kernel_size=8, stride=4),
-            nn.ReLU(),
-            nn.Conv2d(32, 64, kernel_size=4, stride=2),
-            nn.ReLU(),
-            nn.Conv2d(64, 64, kernel_size=3, stride=1),
-            nn.ReLU(),
-        )
+        self.conv = _build_nature_conv(in_channels)
         self.value_head = nn.Sequential(
             nn.Linear(64 * 7 * 7, 512),
             nn.ReLU(),
@@ -102,40 +69,6 @@ class DuelingQNetwork(nn.Module):
         value = self.value_head(features)
         advantage = self.advantage_head(features)
         return value + (advantage - advantage.mean(dim=1, keepdim=True))
-
-
-class ImpalaResidualBlock(nn.Module):
-    """Residual block used in the IMPALA CNN architecture."""
-
-    def __init__(self, channels: int):
-        super().__init__()
-        self.block = nn.Sequential(
-            nn.ReLU(),
-            nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1),
-            nn.ReLU(),
-            nn.Conv2d(channels, channels, kernel_size=3, stride=1, padding=1),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.block(x)
-
-
-class ImpalaConvSequence(nn.Module):
-    """Downsampling conv + max-pool + two residual blocks (Espeholt et al., 2018)."""
-
-    def __init__(self, in_channels: int, out_channels: int):
-        super().__init__()
-        self.conv = nn.Conv2d(
-            in_channels, out_channels, kernel_size=3, stride=1, padding=1
-        )
-        self.pool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
-        self.res1 = ImpalaResidualBlock(out_channels)
-        self.res2 = ImpalaResidualBlock(out_channels)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.pool(self.conv(x))
-        x = self.res1(x)
-        return self.res2(x)
 
 
 class ImpalaQNetwork(nn.Module):
@@ -166,7 +99,7 @@ class ReplayBuffer:
     def __init__(
         self,
         capacity: int,
-        frame_shape: tuple[int, int] = (84, 84),
+        frame_shape: tuple[int, int] = OBS_SHAPE,
         frame_stack: int = 4,
     ):
         self.capacity = capacity
@@ -279,7 +212,7 @@ class MultiEnvReplayBuffer:
         self,
         num_envs: int,
         capacity: int,
-        frame_shape: tuple[int, int] = (84, 84),
+        frame_shape: tuple[int, int] = OBS_SHAPE,
         frame_stack: int = 4,
     ):
         self.num_envs = num_envs
@@ -292,6 +225,10 @@ class MultiEnvReplayBuffer:
 
     def __len__(self) -> int:
         return sum(len(b) for b in self._buffers)
+
+    def sampleable_count(self) -> int:
+        """Return total sampleable transitions across all per-environment buffers."""
+        return sum(b.sampleable_count() for b in self._buffers)
 
     def push(
         self,
@@ -350,10 +287,7 @@ class DeepQAgent(Agent):
         device: str | None = None,
     ):
         self.action_space = env.action_space
-        if isinstance(self.action_space, gym.spaces.MultiDiscrete):
-            self.n_actions = int(self.action_space.nvec[0])
-        else:
-            self.n_actions = find_dimension(self.action_space)[0]
+        self.n_actions = extract_n_actions(self.action_space)
         self.num_envs = num_envs
         self.gamma = discount_factor
         self.batch_size = batch_size
@@ -377,7 +311,7 @@ class DeepQAgent(Agent):
         self.frame_stack = frame_stack
         self.use_roi = use_roi
         self.include_next_piece = include_next_piece
-        self.device = _select_device(device)
+        self.device = select_device(device)
 
         net_cls = arch_map[arch]
         self.online_net = net_cls(self.n_actions, in_channels=frame_stack).to(
@@ -396,80 +330,73 @@ class DeepQAgent(Agent):
         self.replay_buffer: ReplayBuffer | MultiEnvReplayBuffer
         if num_envs > 1:
             self.replay_buffer = MultiEnvReplayBuffer(
-                num_envs, buffer_size, frame_shape=(84, 84), frame_stack=frame_stack
+                num_envs, buffer_size, frame_shape=OBS_SHAPE, frame_stack=frame_stack
             )
         else:
             self.replay_buffer = ReplayBuffer(
-                buffer_size, frame_shape=(84, 84), frame_stack=frame_stack
+                buffer_size, frame_shape=OBS_SHAPE, frame_stack=frame_stack
             )
-        self._online_stack = np.empty((num_envs, frame_stack, 84, 84), dtype=np.uint8)
-        self._env_ended = np.ones(num_envs, dtype=np.bool_)
-        self._episode_ended = True
+        self._stack = FrameStackState(
+            num_envs,
+            frame_stack,
+            use_roi=use_roi,
+            include_next_piece=include_next_piece,
+        )
         self._last_state_ref: np.ndarray | None = None
         self._last_frame: np.ndarray | None = None
-        self._last_frames: list[np.ndarray] | None = None
+        self._last_states_ref: np.ndarray | None = None
+        self._last_frames: list[np.ndarray | None] | None = None
 
         self._env_steps = 0
         self.num_updates = 0
         self.last_loss: float | None = None
-        self.loss_history: list[float] = []
+        self._loss_sum = 0.0
+        self._loss_count = 0
 
-    def _preprocess(self, state: np.ndarray) -> np.ndarray:
-        """Convert RGB frame to an (84, 84) uint8 grayscale array with optional ROI crop."""
-        if not self.use_roi:
-            return _resize_gray(_rgb_to_gray(state), (84, 84))
-
-        by0, by1, bx0, bx1 = BOARD_ROI
-        board_gray = _rgb_to_gray(state[by0:by1, bx0:bx1])
-        if not self.include_next_piece:
-            return _resize_gray(board_gray, (84, 84))
-
-        canvas = np.zeros((84, 84), dtype=np.uint8)
-        canvas[:, :60] = _resize_gray(board_gray, (84, 60))
-        ny0, ny1, nx0, nx1 = NEXT_PIECE_ROI
-        next_gray = _rgb_to_gray(state[ny0:ny1, nx0:nx1])
-        canvas[:24, 60:84] = _resize_gray(next_gray, (24, 24))
-        return canvas
+    @property
+    def mean_loss(self) -> float | None:
+        """Return the running mean Huber loss over all optimization steps."""
+        if self._loss_count == 0:
+            return None
+        return self._loss_sum / self._loss_count
 
     def reset_episode(self) -> None:
         """Clear per-episode online frame stack and preprocessing cache."""
-        self._episode_ended = True
-        self._env_ended[:] = True
+        self._stack.reset_all()
         self._last_state_ref = None
         self._last_frame = None
+        self._last_states_ref = None
         self._last_frames = None
 
     def reset_env(self, env_idx: int) -> None:
         """Mark a single parallel environment slot as starting a new episode."""
-        self._env_ended[env_idx] = True
-
-    def _push_online_frame(self, frame: np.ndarray, env_idx: int = 0) -> None:
-        if env_idx == 0 and self._episode_ended:
-            self._env_ended[0] = True
-            self._episode_ended = False
-        if self._env_ended[env_idx]:
-            self._online_stack[env_idx] = frame
-            self._env_ended[env_idx] = False
-        else:
-            self._online_stack[env_idx, :-1] = self._online_stack[env_idx, 1:]
-            self._online_stack[env_idx, -1] = frame
+        self._stack.reset_env(env_idx)
 
     def pick_actions(
-        self, states: np.ndarray, exploration_factor: float = 0.0
+        self,
+        states: np.ndarray,
+        exploration_factor: float = 0.0,
+        active_mask: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Select actions for a batch of parallel environments in one forward pass."""
-        frames = [self._preprocess(states[i]) for i in range(self.num_envs)]
+        """Select actions for parallel environments in one forward pass, skipping inactive envs."""
+        active = (
+            np.ones(self.num_envs, dtype=np.bool_)
+            if active_mask is None
+            else active_mask
+        )
+        frames = self._stack.push_obs_batch(states, active_mask=active)
+        self._last_states_ref = states
         self._last_frames = frames
-        for i, frame in enumerate(frames):
-            self._push_online_frame(frame, env_idx=i)
 
-        rand_mask = np.random.random(self.num_envs) < exploration_factor
-        actions = np.empty(self.num_envs, dtype=np.int64)
-        if not np.all(rand_mask):
+        actions = np.zeros(self.num_envs, dtype=np.int64)
+        rand_mask = (np.random.random(self.num_envs) < exploration_factor) & active
+        greedy_mask = active & ~rand_mask
+        if np.any(greedy_mask):
             with torch.no_grad():
-                q_values = self.online_net(self._to_tensor(self._online_stack))
-            greedy = torch.argmax(q_values, dim=1).cpu().numpy()
-            actions[~rand_mask] = greedy[~rand_mask]
+                q_values = self.online_net(
+                    to_normalized_tensor(self._stack.buffer[greedy_mask], self.device)
+                )
+            actions[greedy_mask] = torch.argmax(q_values, dim=1).cpu().numpy()
         if np.any(rand_mask):
             actions[rand_mask] = np.random.randint(
                 0, self.n_actions, size=int(rand_mask.sum())
@@ -487,48 +414,52 @@ class DeepQAgent(Agent):
     ) -> None:
         """Push transitions from parallel envs and run scheduled optimization steps."""
         assert isinstance(self.replay_buffer, MultiEnvReplayBuffer)
-        frames = (
-            self._last_frames
-            if self._last_frames is not None
-            else [self._preprocess(old_states[i]) for i in range(self.num_envs)]
+        cached_frames = (
+            self._last_frames if old_states is self._last_states_ref else None
         )
+        self._last_states_ref = None
+        self._last_frames = None
         for i in range(self.num_envs):
             if active_mask is not None and not active_mask[i]:
                 continue
             self._env_steps += 1
             term = bool(terminateds[i])
             trunc = bool(truncateds[i])
+            cached = cached_frames[i] if cached_frames is not None else None
+            frame = (
+                cached if cached is not None else self._stack.preprocess(old_states[i])
+            )
             self.replay_buffer.push(
-                i, frames[i], int(actions[i]), float(rewards[i]), term, trunc
+                i, frame, int(actions[i]), float(rewards[i]), term, trunc
             )
             if term or trunc:
-                self._env_ended[i] = True
+                self._stack.reset_env(i)
             if (
                 len(self.replay_buffer) >= self.min_buffer_size
                 and self._env_steps % self.train_every == 0
+                and self.replay_buffer.sampleable_count() > 0
             ):
                 self._optimize_step()
 
-    def _to_tensor(self, states: np.ndarray) -> torch.Tensor:
-        return torch.from_numpy(states).to(self.device, dtype=torch.float32) / 255.0
-
-    def pick_action(self, current_state, exploration_factor: float = 0.0) -> int:
-        frame = self._preprocess(current_state)
-        self._last_state_ref = current_state
+    def pick_action(self, state, exploration_factor: float = 0.0) -> int:
+        frame = self._stack.preprocess(state)
+        self._last_state_ref = state
         self._last_frame = frame
-        self._push_online_frame(frame)
+        self._stack.push_frame(frame, env_idx=0)
         if random.random() < exploration_factor:
             return int(self.action_space.sample())
         with torch.no_grad():
-            q_values = self.online_net(self._to_tensor(self._online_stack[:1]))
+            q_values = self.online_net(
+                to_normalized_tensor(self._stack.buffer[:1], self.device)
+            )
         return int(torch.argmax(q_values, dim=1).item())
 
     def _optimize_step(self) -> float:
         states, actions, rewards, next_states, dones = self.replay_buffer.sample(
             self.batch_size
         )
-        states_t = self._to_tensor(states)
-        next_states_t = self._to_tensor(next_states)
+        states_t = to_normalized_tensor(states, self.device)
+        next_states_t = to_normalized_tensor(next_states, self.device)
         actions_t = torch.from_numpy(actions).to(self.device).unsqueeze(1)
         rewards_t = torch.from_numpy(rewards).to(self.device).unsqueeze(1)
         dones_t = torch.from_numpy(dones).to(self.device).unsqueeze(1)
@@ -557,7 +488,8 @@ class DeepQAgent(Agent):
 
         loss_value = float(loss.item())
         self.last_loss = loss_value
-        self.loss_history.append(loss_value)
+        self._loss_sum += loss_value
+        self._loss_count += 1
         return loss_value
 
     def update_policy(
@@ -569,11 +501,14 @@ class DeepQAgent(Agent):
         done: bool = False,
         truncated: bool = False,
     ) -> None:
+        assert isinstance(self.replay_buffer, ReplayBuffer)
         self._env_steps += 1
         if old_state is self._last_state_ref and self._last_frame is not None:
             s = self._last_frame
         else:
-            s = self._preprocess(old_state)
+            s = self._stack.preprocess(old_state)
+        self._last_state_ref = None
+        self._last_frame = None
         episode_end = bool(done or truncated)
         self.replay_buffer.push(
             s, int(action), float(reward), bool(done), episode_end=episode_end
@@ -584,6 +519,7 @@ class DeepQAgent(Agent):
         if (
             len(self.replay_buffer) >= self.min_buffer_size
             and self._env_steps % self.train_every == 0
+            and self.replay_buffer.sampleable_count() > 0
         ):
             self._optimize_step()
 
@@ -614,12 +550,27 @@ class DeepQAgent(Agent):
         if include_optimizer:
             payload["target_net"] = self.target_net.state_dict()
             payload["optimizer"] = self.optimizer.state_dict()
+            payload["loss_stats"] = {
+                "last_loss": self.last_loss,
+                "loss_sum": self._loss_sum,
+                "loss_count": self._loss_count,
+            }
         torch.save(payload, out)
         return out
 
     def load(self, path: str | Path, load_optimizer: bool = True) -> dict:
         """Load model weights (and optionally optimizer state) from a checkpoint file."""
         payload = torch.load(Path(path), map_location=self.device, weights_only=False)
+        validate_checkpoint_config(
+            payload,
+            {
+                "arch": self.arch,
+                "n_actions": self.n_actions,
+                "frame_stack": self.frame_stack,
+                "use_roi": self.use_roi,
+                "include_next_piece": self.include_next_piece,
+            },
+        )
         self.online_net.load_state_dict(payload["online_net"])
         if "target_net" in payload:
             self.target_net.load_state_dict(payload["target_net"])
@@ -627,6 +578,11 @@ class DeepQAgent(Agent):
             self.target_net.load_state_dict(self.online_net.state_dict())
         if load_optimizer and "optimizer" in payload:
             self.optimizer.load_state_dict(payload["optimizer"])
+        loss_stats = payload.get("loss_stats")
+        if isinstance(loss_stats, dict):
+            self.last_loss = loss_stats.get("last_loss")
+            self._loss_sum = float(loss_stats.get("loss_sum", 0.0))
+            self._loss_count = int(loss_stats.get("loss_count", 0))
         self.num_updates = int(payload.get("num_updates", 0))
         self._env_steps = int(payload.get("env_steps", 0))
         return payload.get("metadata", {})

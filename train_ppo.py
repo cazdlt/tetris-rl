@@ -5,8 +5,14 @@ from datetime import UTC, datetime
 import numpy as np
 
 from rl.agents import PPOAgent
+from rl.agents.vision import OBS_SIZE
 from rl.environments import Tetris
-from rl.experiment import EpisodeResults, Experiment, ExperimentResults
+from rl.experiment import (
+    EpisodeResults,
+    Experiment,
+    ExperimentResults,
+    VectorEpisodeTracker,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -27,9 +33,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--update-epochs", type=int, default=4)
     parser.add_argument("--minibatch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2.5e-4)
+    parser.add_argument("--gamma", type=float, default=0.99)
+    parser.add_argument("--gae-lambda", type=float, default=0.95)
     parser.add_argument("--ent-coef", type=float, default=0.02)
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--clip-coef", type=float, default=0.2)
+    parser.add_argument("--max-grad-norm", type=float, default=0.5)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -52,13 +61,6 @@ def main():
         frame_skip=args.frame_skip,
         render_mode=None,
     )
-    vec_env = Tetris.make_vector_env(
-        num_envs=args.num_envs,
-        level=args.level,
-        reward_mode=args.reward_mode,
-        frame_skip=args.frame_skip,
-        max_steps=args.max_steps,
-    )
     experiment = Experiment(
         exp_name, single_env, seed=args.seed, solve_condition=Tetris.solve_condition
     )
@@ -66,13 +68,24 @@ def main():
         single_env,
         arch=args.arch,
         learning_rate=args.lr,
+        gamma=args.gamma,
+        gae_lambda=args.gae_lambda,
         ent_coef=args.ent_coef,
         vf_coef=args.vf_coef,
         clip_coef=args.clip_coef,
+        max_grad_norm=args.max_grad_norm,
         update_epochs=args.update_epochs,
         minibatch_size=args.minibatch_size,
         num_envs=args.num_envs,
         device=args.device,
+    )
+    single_env.close()
+    vec_env = Tetris.make_vector_env(
+        num_envs=args.num_envs,
+        level=args.level,
+        reward_mode=args.reward_mode,
+        frame_skip=args.frame_skip,
+        max_steps=args.max_steps,
     )
 
     print(
@@ -91,13 +104,15 @@ def main():
     )
 
     obs_buf = np.empty(
-        (args.num_steps, args.num_envs, agent.frame_stack, 84, 84), dtype=np.uint8
+        (args.num_steps, args.num_envs, agent.frame_stack, OBS_SIZE, OBS_SIZE),
+        dtype=np.uint8,
     )
     actions_buf = np.empty((args.num_steps, args.num_envs), dtype=np.int64)
     logprobs_buf = np.empty((args.num_steps, args.num_envs), dtype=np.float32)
     rewards_buf = np.empty((args.num_steps, args.num_envs), dtype=np.float32)
     dones_buf = np.empty((args.num_steps, args.num_envs), dtype=np.float32)
     values_buf = np.empty((args.num_steps, args.num_envs), dtype=np.float32)
+    valid_buf = np.ones((args.num_steps, args.num_envs), dtype=np.bool_)
 
     episodes: list[EpisodeResults] = []
     best_metric: tuple[int, float] | None = None
@@ -108,11 +123,7 @@ def main():
         next_obs, _ = vec_env.reset(seed=args.seed)
         agent.reset_episode()
         next_done = np.zeros(args.num_envs, dtype=np.float32)
-        needs_autoreset = np.zeros(args.num_envs, dtype=np.bool_)
-
-        ep_returns = np.zeros(args.num_envs, dtype=np.float64)
-        ep_lengths = np.zeros(args.num_envs, dtype=np.int64)
-        ep_starts = np.full(args.num_envs, time.time(), dtype=np.float64)
+        tracker = VectorEpisodeTracker(args.num_envs, experiment.solve_condition)
 
         log_every = max(1, num_updates // 10)
         global_steps = 0
@@ -122,76 +133,70 @@ def main():
             agent.optimizer.param_groups[0]["lr"] = frac * args.lr
 
             for step in range(args.num_steps):
-                stacked = agent.push_obs_batch(next_obs)
-                obs_buf[step] = stacked
+                active_mask = tracker.active_mask
+                valid_buf[step] = active_mask
                 dones_buf[step] = next_done
 
-                actions, log_probs, values = agent.act_batch(stacked)
+                stacked = agent.push_obs_batch(next_obs, active_mask=active_mask)
+                obs_buf[step] = stacked
+
+                actions = np.zeros(args.num_envs, dtype=np.int64)
+                logprobs_buf[step] = 0.0
+                values_buf[step] = 0.0
+                if np.any(active_mask):
+                    act_a, logp_a, val_a = agent.act_batch(stacked[active_mask])
+                    actions[active_mask] = act_a
+                    logprobs_buf[step, active_mask] = logp_a
+                    values_buf[step, active_mask] = val_a
                 actions_buf[step] = actions
-                logprobs_buf[step] = log_probs
-                values_buf[step] = values
 
                 next_obs, rewards, terminateds, truncateds, infos = vec_env.step(
                     actions
                 )
-                global_steps += args.num_envs
+                global_steps += int(active_mask.sum())
 
-                now = time.time()
-                next_autoreset = np.zeros(args.num_envs, dtype=np.bool_)
-                for i in range(args.num_envs):
-                    if needs_autoreset[i]:
-                        rewards_buf[step, i] = 0.0
-                        terminateds[i] = False
-                        truncateds[i] = False
-                        ep_returns[i] = 0.0
-                        ep_lengths[i] = 0
-                        ep_starts[i] = now
-                        agent.reset_env(i)
-                        continue
-
-                    rewards_buf[step, i] = float(rewards[i])
-                    ep_returns[i] += float(rewards[i])
-                    ep_lengths[i] += 1
-                    if terminateds[i] or truncateds[i]:
-                        scores = infos.get("score")
-                        lines_arr = infos.get("number_of_lines")
-                        ep_score = int(scores[i]) if scores is not None else None
-                        ep_lines = int(lines_arr[i]) if lines_arr is not None else None
-                        res = EpisodeResults(
-                            last_reward=float(rewards[i]),
-                            total_reward=float(ep_returns[i]),
-                            length=int(ep_lengths[i]),
-                            elapsed_time=now - float(ep_starts[i]),
-                            score=ep_score,
-                            lines=ep_lines,
+                rewards_buf[step] = np.where(active_mask, rewards, 0.0)
+                completed, trunc_mask = tracker.step(
+                    rewards,
+                    terminateds,
+                    truncateds,
+                    infos,
+                    on_autoreset=agent.reset_env,
+                )
+                for res in completed:
+                    episodes.append(res)
+                    total_lines += res.lines or 0
+                    metric = (res.lines or 0, res.total_reward)
+                    if best_metric is None or metric > best_metric:
+                        best_metric = metric
+                        agent.save(
+                            best_ckpt,
+                            metadata={
+                                "update": update_idx,
+                                "lines": res.lines,
+                                "score": res.score,
+                                "total_reward": res.total_reward,
+                                "length": res.length,
+                            },
+                            include_optimizer=False,
                         )
-                        episodes.append(res)
-                        total_lines += ep_lines or 0
-                        next_autoreset[i] = True
-                        metric = (res.lines or 0, res.total_reward)
-                        if best_metric is None or metric > best_metric:
-                            best_metric = metric
-                            agent.save(
-                                best_ckpt,
-                                metadata={
-                                    "update": update_idx,
-                                    "lines": res.lines,
-                                    "score": res.score,
-                                    "total_reward": res.total_reward,
-                                    "length": res.length,
-                                },
-                                include_optimizer=False,
-                            )
 
-                next_done = np.logical_or(terminateds, truncateds).astype(np.float32)
-                needs_autoreset = next_autoreset
+                if np.any(trunc_mask):
+                    # Bootstrap value of the final observation on TimeLimit truncation.
+                    trunc_values = agent.bootstrap_values(
+                        next_obs, active_mask=trunc_mask
+                    )
+                    rewards_buf[step, trunc_mask] += (
+                        agent.gamma * trunc_values[trunc_mask]
+                    )
 
-            prev_stack = agent._online_stack.copy()
-            prev_ended = agent._env_ended.copy()
-            next_stacked = agent.push_obs_batch(next_obs)
-            next_value = agent.value_batch(next_stacked)
-            agent._online_stack[:] = prev_stack
-            agent._env_ended[:] = prev_ended
+                next_done = (
+                    np.logical_or(terminateds, truncateds) & active_mask
+                ).astype(np.float32)
+
+            next_value = agent.bootstrap_values(
+                next_obs, active_mask=tracker.active_mask
+            )
 
             stats = agent.update(
                 obs_buf,
@@ -202,6 +207,7 @@ def main():
                 values_buf,
                 next_value,
                 next_done,
+                valid_mask=valid_buf,
             )
 
             if (
@@ -258,9 +264,12 @@ def main():
             "update_epochs": args.update_epochs,
             "minibatch_size": args.minibatch_size,
             "lr": args.lr,
+            "gamma": args.gamma,
+            "gae_lambda": args.gae_lambda,
             "ent_coef": args.ent_coef,
             "vf_coef": args.vf_coef,
             "clip_coef": args.clip_coef,
+            "max_grad_norm": args.max_grad_norm,
             "arch": agent.arch,
             "frame_stack": agent.frame_stack,
             "use_roi": agent.use_roi,
@@ -270,6 +279,7 @@ def main():
             "train_duration_s": round(train_duration_s, 2),
             "num_updates": agent.num_updates,
             "last_stats": agent.last_stats,
+            "stats_history": agent.stats_history,
             "best_checkpoint": best_ckpt,
             "final_checkpoint": final_ckpt,
             "best_metric": best_metric,
@@ -278,9 +288,17 @@ def main():
     print(f"Saved train log to {train_log}")
 
     print("testing")
+    single_env = Tetris.make_env(
+        level=args.level,
+        reward_mode=args.reward_mode,
+        frame_skip=args.frame_skip,
+        render_mode=None,
+    )
+    experiment.env = single_env
     t_test_start = time.perf_counter()
+    test_seed = args.seed + 1000
     test_results = experiment.test(
-        agent, args.test_episodes, args.max_steps, render=False
+        agent, args.test_episodes, args.max_steps, render=False, seed=test_seed
     )
     test_duration_s = time.perf_counter() - t_test_start
     total_duration_s = train_duration_s + test_duration_s
@@ -293,7 +311,7 @@ def main():
             "reward_mode": args.reward_mode,
             "frame_skip": args.frame_skip,
             "arch": agent.arch,
-            "seed": args.seed,
+            "seed": test_seed,
             "max_steps": args.max_steps,
             "device": str(agent.device),
             "test_duration_s": round(test_duration_s, 2),

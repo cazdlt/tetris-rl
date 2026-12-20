@@ -1,15 +1,14 @@
-from typing import Optional, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import gymnasium as gym
 
-from ..experiment import EpisodeResults
+if TYPE_CHECKING:
+    from ..experiment import EpisodeResults
 
 
 class Environment(Protocol):
     @staticmethod
-    def make_env(*, render_mode: Optional[str] = None, **kwargs) -> gym.Env:
-        ...
+    def make_env(*, render_mode: str | None = None, **kwargs) -> gym.Env: ...
 
     @staticmethod
-    def solve_condition(result: EpisodeResults) -> Optional[bool]:
-        ...
+    def solve_condition(result: "EpisodeResults") -> bool | None: ...

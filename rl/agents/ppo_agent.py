@@ -6,21 +6,27 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 
-from .agent import Agent, find_dimension
-from .deep_q_agent import (
-    BOARD_ROI,
-    NEXT_PIECE_ROI,
+from .agent import Agent
+from .vision import (
+    OBS_SIZE,
+    FrameStackState,
     ImpalaConvSequence,
-    _resize_gray,
-    _rgb_to_gray,
-    _select_device,
+    extract_n_actions,
+    select_device,
+    to_normalized_tensor,
+    validate_checkpoint_config,
 )
 
 
-def _layer_init(layer: nn.Module, std: float = np.sqrt(2), bias_const: float = 0.0):
+def _layer_init(
+    layer: nn.Conv2d | nn.Linear,
+    std: float = float(np.sqrt(2)),
+    bias_const: float = 0.0,
+) -> nn.Conv2d | nn.Linear:
     """Apply orthogonal initialization commonly used in PPO."""
     nn.init.orthogonal_(layer.weight, std)
-    nn.init.constant_(layer.bias, bias_const)
+    if layer.bias is not None:
+        nn.init.constant_(layer.bias, bias_const)
     return layer
 
 
@@ -111,10 +117,7 @@ class PPOAgent(Agent):
         device: str | None = None,
     ):
         self.action_space = env.action_space
-        if isinstance(self.action_space, gym.spaces.MultiDiscrete):
-            self.n_actions = int(self.action_space.nvec[0])
-        else:
-            self.n_actions = find_dimension(self.action_space)[0]
+        self.n_actions = extract_n_actions(self.action_space)
 
         self.arch = arch
         self.gamma = gamma
@@ -129,7 +132,7 @@ class PPOAgent(Agent):
         self.use_roi = use_roi
         self.include_next_piece = include_next_piece
         self.num_envs = num_envs
-        self.device = _select_device(device)
+        self.device = select_device(device)
 
         self.net = ActorCriticNet(
             self.n_actions, in_channels=frame_stack, arch=arch
@@ -138,47 +141,39 @@ class PPOAgent(Agent):
             self.net.parameters(), lr=learning_rate, eps=1e-5
         )
 
-        self._online_stack = np.empty((num_envs, frame_stack, 84, 84), dtype=np.uint8)
-        self._env_ended = np.ones(num_envs, dtype=np.bool_)
+        self._stack = FrameStackState(
+            num_envs,
+            frame_stack,
+            use_roi=use_roi,
+            include_next_piece=include_next_piece,
+        )
         self.num_updates = 0
         self.last_stats: dict[str, float] = {}
-
-    def _preprocess(self, state: np.ndarray) -> np.ndarray:
-        if not self.use_roi:
-            return _resize_gray(_rgb_to_gray(state), (84, 84))
-        by0, by1, bx0, bx1 = BOARD_ROI
-        board_gray = _rgb_to_gray(state[by0:by1, bx0:bx1])
-        if not self.include_next_piece:
-            return _resize_gray(board_gray, (84, 84))
-        canvas = np.zeros((84, 84), dtype=np.uint8)
-        canvas[:, :60] = _resize_gray(board_gray, (84, 60))
-        ny0, ny1, nx0, nx1 = NEXT_PIECE_ROI
-        next_gray = _rgb_to_gray(state[ny0:ny1, nx0:nx1])
-        canvas[:24, 60:84] = _resize_gray(next_gray, (24, 24))
-        return canvas
-
-    def _to_tensor(self, arr: np.ndarray) -> torch.Tensor:
-        return torch.from_numpy(arr).to(self.device, dtype=torch.float32) / 255.0
+        self.stats_history: list[dict[str, float]] = []
 
     def reset_episode(self) -> None:
-        self._env_ended[:] = True
+        self._stack.reset_all()
 
     def reset_env(self, env_idx: int) -> None:
-        self._env_ended[env_idx] = True
+        self._stack.reset_env(env_idx)
 
-    def _push_frame(self, frame: np.ndarray, env_idx: int) -> None:
-        if self._env_ended[env_idx]:
-            self._online_stack[env_idx] = frame
-            self._env_ended[env_idx] = False
-        else:
-            self._online_stack[env_idx, :-1] = self._online_stack[env_idx, 1:]
-            self._online_stack[env_idx, -1] = frame
+    def push_obs_batch(
+        self,
+        obs_batch: np.ndarray,
+        active_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Preprocess and push frames for active envs, returning a copy of the stacked obs."""
+        self._stack.push_obs_batch(obs_batch, active_mask=active_mask)
+        return self._stack.buffer.copy()
 
-    def push_obs_batch(self, obs_batch: np.ndarray) -> np.ndarray:
-        """Preprocess and push a batch of frames, returning a copy of the stacked obs."""
-        for i in range(self.num_envs):
-            self._push_frame(self._preprocess(obs_batch[i]), env_idx=i)
-        return self._online_stack.copy()
+    def bootstrap_values(
+        self,
+        next_obs: np.ndarray,
+        active_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Estimate V(s) for `next_obs` without mutating internal frame-stack state."""
+        stacked = self._stack.peek_obs_batch(next_obs, active_mask=active_mask)
+        return self.value_batch(stacked)
 
     def act_batch(
         self, stacked_obs: np.ndarray
@@ -186,7 +181,7 @@ class PPOAgent(Agent):
         """Sample actions and compute log_probs and values for a batch of stacked obs."""
         with torch.no_grad():
             actions, log_probs, _, values = self.net.get_action_and_value(
-                self._to_tensor(stacked_obs)
+                to_normalized_tensor(stacked_obs, self.device)
             )
         return (
             actions.cpu().numpy().astype(np.int64),
@@ -197,14 +192,14 @@ class PPOAgent(Agent):
     def value_batch(self, stacked_obs: np.ndarray) -> np.ndarray:
         """Estimate state values V(s) for bootstrapping at the end of a rollout."""
         with torch.no_grad():
-            values = self.net.get_value(self._to_tensor(stacked_obs))
+            values = self.net.get_value(to_normalized_tensor(stacked_obs, self.device))
         return values.cpu().numpy().astype(np.float32)
 
-    def pick_action(self, current_state, exploration_factor: float = 0.0) -> int:
+    def pick_action(self, state, exploration_factor: float = 0.0) -> int:
         """Select a single action (greedy if exploration_factor == 0, else stochastic)."""
-        self._push_frame(self._preprocess(current_state), env_idx=0)
+        self._stack.push_frame(self._stack.preprocess(state), env_idx=0)
         with torch.no_grad():
-            x = self._to_tensor(self._online_stack[:1])
+            x = to_normalized_tensor(self._stack.buffer[:1], self.device)
             if exploration_factor <= 0.0:
                 action = self.net.get_greedy_action(x)
             else:
@@ -212,7 +207,13 @@ class PPOAgent(Agent):
         return int(action.item())
 
     def update_policy(
-        self, old_state, action, new_state, reward, done: bool = False
+        self,
+        old_state,
+        action,
+        new_state,
+        reward,
+        done: bool = False,
+        truncated: bool = False,
     ) -> None:
         """PPO updates in rollout batches via update(); single-step updates are no-ops."""
         return
@@ -227,11 +228,17 @@ class PPOAgent(Agent):
         values: np.ndarray,
         next_value: np.ndarray,
         next_done: np.ndarray,
+        valid_mask: np.ndarray | None = None,
     ) -> dict[str, float]:
-        """Compute GAE advantages and perform clipped PPO epochs over the rollout."""
+        """Compute GAE advantages and perform clipped PPO epochs over valid rollout steps."""
         num_steps, num_envs = rewards.shape
         advantages = np.zeros_like(rewards, dtype=np.float32)
         last_gae = np.zeros(num_envs, dtype=np.float32)
+        valid = (
+            np.ones((num_steps, num_envs), dtype=np.bool_)
+            if valid_mask is None
+            else valid_mask
+        )
 
         for t in reversed(range(num_steps)):
             if t == num_steps - 1:
@@ -241,21 +248,33 @@ class PPOAgent(Agent):
                 next_nonterminal = 1.0 - dones[t + 1]
                 next_val = values[t + 1]
             delta = rewards[t] + self.gamma * next_val * next_nonterminal - values[t]
-            last_gae = (
-                delta + self.gamma * self.gae_lambda * next_nonterminal * last_gae
-            )
+            raw_gae = delta + self.gamma * self.gae_lambda * next_nonterminal * last_gae
+            step_valid = valid[t]
+            last_gae = np.where(step_valid, raw_gae, 0.0)
             advantages[t] = last_gae
 
         returns = advantages + values
 
-        b_obs = obs.reshape(-1, self.frame_stack, 84, 84)
-        b_actions = torch.from_numpy(actions.reshape(-1)).to(self.device)
-        b_logprobs = torch.from_numpy(log_probs.reshape(-1)).to(self.device)
-        b_advantages = torch.from_numpy(advantages.reshape(-1)).to(self.device)
-        b_returns = torch.from_numpy(returns.reshape(-1)).to(self.device)
-        b_values = torch.from_numpy(values.reshape(-1)).to(self.device)
+        flat_valid = valid.reshape(-1)
+        b_obs = obs.reshape(-1, self.frame_stack, OBS_SIZE, OBS_SIZE)[flat_valid]
+        b_actions = torch.from_numpy(actions.reshape(-1)[flat_valid]).to(self.device)
+        b_logprobs = torch.from_numpy(log_probs.reshape(-1)[flat_valid]).to(self.device)
+        b_advantages = torch.from_numpy(advantages.reshape(-1)[flat_valid]).to(
+            self.device
+        )
+        b_returns = torch.from_numpy(returns.reshape(-1)[flat_valid]).to(self.device)
+        b_values = torch.from_numpy(values.reshape(-1)[flat_valid]).to(self.device)
 
         batch_size = b_actions.shape[0]
+        if batch_size == 0:
+            raise ValueError("PPO rollout has no valid transitions to update on.")
+        # Normalize across the full valid rollout to avoid NaN when a trailing minibatch has size 1.
+        if batch_size > 1:
+            b_advantages = (b_advantages - b_advantages.mean()) / (
+                b_advantages.std(correction=0) + 1e-8
+            )
+        else:
+            b_advantages = torch.zeros_like(b_advantages)
         inds = np.arange(batch_size)
         pg_losses, v_losses, entropies, approx_kls, clipfracs = [], [], [], [], []
 
@@ -263,7 +282,7 @@ class PPOAgent(Agent):
             np.random.shuffle(inds)
             for start in range(0, batch_size, self.minibatch_size):
                 mb_inds = inds[start : start + self.minibatch_size]
-                mb_obs = self._to_tensor(b_obs[mb_inds])
+                mb_obs = to_normalized_tensor(b_obs[mb_inds], self.device)
                 mb_actions = b_actions[mb_inds]
                 mb_logprobs = b_logprobs[mb_inds]
                 mb_adv = b_advantages[mb_inds]
@@ -281,8 +300,6 @@ class PPOAgent(Agent):
                     clipfrac = (
                         ((ratio - 1.0).abs() > self.clip_coef).float().mean().item()
                     )
-
-                mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
 
                 pg_loss1 = -mb_adv * ratio
                 pg_loss2 = -mb_adv * torch.clamp(
@@ -313,6 +330,8 @@ class PPOAgent(Agent):
 
         self.num_updates += 1
         stats = {
+            "update": float(self.num_updates),
+            "lr": float(self.optimizer.param_groups[0]["lr"]),
             "pg_loss": float(np.mean(pg_losses)),
             "v_loss": float(np.mean(v_losses)),
             "entropy": float(np.mean(entropies)),
@@ -320,6 +339,7 @@ class PPOAgent(Agent):
             "clipfrac": float(np.mean(clipfracs)),
         }
         self.last_stats = stats
+        self.stats_history.append(stats)
         return stats
 
     def save(
@@ -349,6 +369,16 @@ class PPOAgent(Agent):
 
     def load(self, path: str | Path, load_optimizer: bool = True) -> dict:
         payload = torch.load(Path(path), map_location=self.device, weights_only=False)
+        validate_checkpoint_config(
+            payload,
+            {
+                "arch": self.arch,
+                "n_actions": self.n_actions,
+                "frame_stack": self.frame_stack,
+                "use_roi": self.use_roi,
+                "include_next_piece": self.include_next_piece,
+            },
+        )
         self.net.load_state_dict(payload["net"])
         if load_optimizer and "optimizer" in payload:
             self.optimizer.load_state_dict(payload["optimizer"])

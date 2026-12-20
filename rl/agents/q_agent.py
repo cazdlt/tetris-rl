@@ -20,12 +20,12 @@ class QAgent(Agent):
     def reset_episode(self) -> None:
         pass
 
-    def pick_action(self, current_state, exploration_factor=0):
+    def pick_action(self, state, exploration_factor=0):
         p = random.uniform(0, 1)
-        if (p < exploration_factor) or np.sum(self.Q[current_state, :]) == 0:
+        if (p < exploration_factor) or np.sum(self.Q[state, :]) == 0:
             action = self.action_space.sample()
         else:
-            action = np.argmax(self.Q[current_state, :])
+            action = np.argmax(self.Q[state, :])
         return int(action)
 
     def update_policy(
@@ -37,6 +37,7 @@ class QAgent(Agent):
         done: bool = False,
         truncated: bool = False,
     ):
+        target = reward if done else reward + self.gamma * np.max(self.Q[new_state, :])
         self.Q[old_state, action] = (1 - self.alpha) * self.Q[
             old_state, action
-        ] + self.alpha * (reward + self.gamma * np.max(self.Q[new_state, :]))
+        ] + self.alpha * target

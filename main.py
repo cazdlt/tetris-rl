@@ -100,6 +100,7 @@ def main():
 
     t_train_start = time.perf_counter()
     if args.num_envs > 1:
+        env.close()
         vec_env = Tetris.make_vector_env(
             num_envs=args.num_envs,
             level=args.level,
@@ -120,6 +121,13 @@ def main():
             )
         finally:
             vec_env.close()
+        env = Tetris.make_env(
+            level=args.level,
+            reward_mode=args.reward_mode,
+            frame_skip=args.frame_skip,
+            render_mode=None,
+        )
+        experiment.env = env
     else:
         results = experiment.train(
             agent,
@@ -134,11 +142,7 @@ def main():
     train_duration_s = time.perf_counter() - t_train_start
     print(results.summary())
     print(f"Train duration: {train_duration_s:.1f}s ({train_duration_s / 60:.2f}m)")
-    mean_loss = (
-        sum(agent.loss_history) / len(agent.loss_history)
-        if agent.loss_history
-        else None
-    )
+    mean_loss = agent.mean_loss
     agent.save(
         FINAL_CKPT,
         metadata={
@@ -194,7 +198,10 @@ def main():
 
     print("testing")
     t_test_start = time.perf_counter()
-    result = experiment.test(agent, args.test_episodes, args.max_steps, render=False)
+    test_seed = args.seed + 1000
+    result = experiment.test(
+        agent, args.test_episodes, args.max_steps, render=False, seed=test_seed
+    )
     test_duration_s = time.perf_counter() - t_test_start
     total_duration_s = train_duration_s + test_duration_s
     test_log = result.save_jsonl(
@@ -205,7 +212,7 @@ def main():
             "reward_mode": args.reward_mode,
             "frame_skip": args.frame_skip,
             "arch": agent.arch,
-            "seed": args.seed,
+            "seed": test_seed,
             "max_steps": args.max_steps,
             "device": str(agent.device),
             "test_duration_s": round(test_duration_s, 2),
