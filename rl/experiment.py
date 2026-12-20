@@ -1,16 +1,20 @@
+import json
 import random
 import time
-from dataclasses import dataclass
-from typing import Callable, Optional
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 
 import gymnasium as gym
 import matplotlib.pyplot as plt
 import numpy as np
 import seaborn as sns
+import torch
 
 from .agents import Agent
 
-SolveCondition = Callable[["EpisodeResults"], Optional[bool]]
+SolveCondition = Callable[["EpisodeResults"], bool | None]
 
 
 class Experiment:
@@ -32,6 +36,7 @@ class Experiment:
         self.env.action_space.seed(seed)
         random.seed(seed)
         np.random.seed(seed)
+        torch.manual_seed(seed)
 
     def render_environment(self, do_render: bool):
         if do_render:
@@ -46,51 +51,92 @@ class Experiment:
         render=False,
     ) -> "EpisodeResults":
         current_state, _ = self.env.reset()
+        agent.reset_episode()
         total_reward = 0.0
         total_steps = 0
         reward = 0.0
+        last_info: dict = {}
         start = time.time()
         self.render_environment(render)
         for step in range(max_steps):
             action = agent.pick_action(current_state, exploration_factor)
             new_state, reward, terminated, truncated, info = self.env.step(action)
             done = terminated or truncated
+            episode_truncated = truncated or (step == max_steps - 1 and not terminated)
+            last_info = info
             self.render_environment(render)
             total_reward += float(reward)
             total_steps += 1
 
             if train:
-                agent.update_policy(current_state, action, new_state, reward)
+                agent.update_policy(
+                    current_state,
+                    action,
+                    new_state,
+                    reward,
+                    done=terminated,
+                    truncated=episode_truncated,
+                )
 
             current_state = new_state
             if done:
                 break
         end = time.time()
         results = EpisodeResults(
-            last_reward= reward,
+            last_reward=float(reward),
             total_reward=total_reward,
             length=total_steps,
             elapsed_time=end - start,
+            score=last_info.get("score"),
+            lines=last_info.get("number_of_lines"),
         )
         results.solved = self.solve_condition(results)
         return results
 
     def train(
-        self, agent: Agent, total_episodes: int, max_steps: int, render=False
+        self,
+        agent: Agent,
+        total_episodes: int,
+        max_steps: int,
+        render=False,
+        eps_start: float = 1.0,
+        eps_end: float = 0.05,
+        eps_decay_frac: float = 0.7,
+        on_episode_end: Callable[[int, "EpisodeResults"], None] | None = None,
     ) -> "ExperimentResults":
 
         results: list[EpisodeResults] = []
+        log_every = max(1, total_episodes // 10)
+        decay_episodes = max(1, int(total_episodes * eps_decay_frac))
+        total_lines = 0
         for episode in range(total_episodes):
-            verbose = episode % (1 * 10 ** round(np.log10(total_episodes / 10))) == 0
-            if verbose:
-                print("\nCurrent episode:", episode)
-            exploration_factor = (1 - episode / total_episodes) ** 0.5
+            verbose = episode % log_every == 0 or episode == total_episodes - 1
+            progress = min(1.0, episode / decay_episodes)
+            exploration_factor = eps_start + (eps_end - eps_start) * progress
             result = self.solve_episode(
                 agent, max_steps, exploration_factor, train=True, render=render
             )
             results.append(result)
+            total_lines += result.lines or 0
+            if on_episode_end is not None:
+                on_episode_end(episode, result)
             if verbose:
-                print("Finished episode. Return:", result.total_reward)
+                sps = (
+                    result.length / result.elapsed_time
+                    if result.elapsed_time > 0
+                    else 0.0
+                )
+                recent = results[-log_every:]
+                avg_ret = sum(r.total_reward for r in recent) / len(recent)
+                print(
+                    f"[ep {episode + 1:>3}/{total_episodes}] "
+                    f"eps={exploration_factor:.2f} "
+                    f"ret={result.total_reward:>6.2f} (avg={avg_ret:>6.2f}) "
+                    f"steps={result.length:>4} "
+                    f"score={result.score} "
+                    f"lines={result.lines} (tot={total_lines}) "
+                    f"{result.elapsed_time:.1f}s ({sps:.0f} steps/s)"
+                )
 
         return ExperimentResults(self, results)
 
@@ -110,7 +156,9 @@ class EpisodeResults:
     total_reward: float
     length: int
     elapsed_time: float
-    solved: Optional[bool] = None
+    score: int | None = None
+    lines: int | None = None
+    solved: bool | None = None
 
 
 class ExperimentResults:
@@ -119,6 +167,30 @@ class ExperimentResults:
         self.results = results
         self.total_episodes = len(results)
         self.solvable = self.results[0].solved is not None
+
+    def save_jsonl(
+        self,
+        path: str | Path,
+        phase: str = "train",
+        metadata: dict | None = None,
+    ) -> Path:
+        """Write run metadata and per-episode results as JSONL."""
+        output_path = Path(path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_record = {
+            "type": "meta",
+            "experiment": self.experiment.name,
+            "phase": phase,
+            "timestamp": datetime.now(UTC).isoformat(),
+            "total_episodes": self.total_episodes,
+            **(metadata or {}),
+        }
+        with output_path.open("w", encoding="utf-8") as f:
+            f.write(json.dumps(meta_record) + "\n")
+            for idx, result in enumerate(self.results):
+                record = {"type": "episode", "episode": idx, **asdict(result)}
+                f.write(json.dumps(record) + "\n")
+        return output_path
 
     def summary(self):
         ret = f"Resultados del experimento {self.experiment.name}:\n"

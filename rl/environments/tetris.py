@@ -1,4 +1,5 @@
 import gymnasium as gym
+import numpy as np
 from gym_tetris import TetrisEnv as BaseTetrisEnv
 from gym_tetris import actions
 from nes_py.wrappers import JoypadSpace
@@ -20,18 +21,85 @@ _JOYPAD_BUTTON_MAP = {
 }
 
 
+REWARD_MODES: dict[str, dict[str, bool]] = {
+    "lines": {
+        "reward_score": False,
+        "reward_lines": True,
+        "penalize_height": False,
+    },
+    "score": {
+        "reward_score": True,
+        "reward_lines": False,
+        "penalize_height": False,
+    },
+    "lines_height": {
+        "reward_score": False,
+        "reward_lines": True,
+        "penalize_height": True,
+    },
+    "score_height": {
+        "reward_score": True,
+        "reward_lines": False,
+        "penalize_height": True,
+    },
+    "all": {
+        "reward_score": True,
+        "reward_lines": True,
+        "penalize_height": True,
+    },
+    "survival_v1": {
+        "reward_score": False,
+        "reward_lines": False,
+        "penalize_height": False,
+    },
+    "survival_v2": {
+        "reward_score": False,
+        "reward_lines": False,
+        "penalize_height": False,
+    },
+    "custom": {
+        "reward_score": False,
+        "reward_lines": False,
+        "penalize_height": False,
+    },
+}
+
+
+def _board_metrics(board: np.ndarray) -> tuple[int, int, int]:
+    """Return (aggregate_height, holes, bumpiness) for a 20x10 Tetris board."""
+    occupied = board != 239
+    rows, cols = occupied.shape
+    heights = np.zeros(cols, dtype=np.int32)
+    holes = 0
+    for c in range(cols):
+        col = occupied[:, c]
+        if col.any():
+            top = int(np.argmax(col))
+            heights[c] = rows - top
+            holes += int((~col[top:]).sum())
+    aggregate_height = int(heights.sum())
+    bumpiness = int(np.abs(np.diff(heights)).sum())
+    return aggregate_height, holes, bumpiness
+
+
 class TetrisGymEnv(BaseTetrisEnv):
     def __init__(
         self,
         *args,
         level: int = 0,
+        reward_mode: str = "lines_height",
         copy_screen: bool = True,
         render_mode: str | None = None,
         **kwargs,
     ):
         self._copy_screen = copy_screen
+        self._reward_mode = reward_mode
         self.level = level
         self._seed = (0, 0)
+        self._current_agg_height = 0
+        self._current_holes = 0
+        self._current_bumpiness = 0
+        self._prev_board: np.ndarray | None = None
         super().__init__(*args, render_mode=render_mode, **kwargs)
 
     @property
@@ -84,6 +152,10 @@ class TetrisGymEnv(BaseTetrisEnv):
         self._current_score = 0
         self._current_lines = 0
         self._current_height = 0
+        self._current_agg_height = 0
+        self._current_holes = 0
+        self._current_bumpiness = 0
+        self._prev_board = None
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         obs, info = super().reset(seed=seed, options=options)
@@ -103,27 +175,101 @@ class TetrisGymEnv(BaseTetrisEnv):
             return frame.copy()
         return frame
 
-    def _get_reward(self):
-        """Return the reward after a step occurs."""
-        reward = 0
-        # reward the change in score
-        if self._reward_score:
-            reward += self._score - self._current_score
-        # reward a line being cleared
-        if self._reward_lines:
-            reward += self._number_of_lines - self._current_lines
-        # penalize a change in height
-        if self._penalize_height:
-            penalty = self._board_height - self._current_height
-            # only apply the penalty for an increase in height (not a decrease)
-            if penalty > 0:
-                reward -= penalty
-        # update the locals
+    def _get_reward_survival_v1(self) -> float:
+        """Shape reward using board deltas (holes, bumpiness, height), lines, and time pressure."""
+        score = int(self._score)
+        lines = int(self._number_of_lines)
+        height = int(self._board_height)
+        board = self._board
+
+        if self._prev_board is not None and np.array_equal(board, self._prev_board):
+            agg_height = self._current_agg_height
+            holes = self._current_holes
+            bumpiness = self._current_bumpiness
+        else:
+            agg_height, holes, bumpiness = _board_metrics(board)
+            self._prev_board = board
+
+        d_lines = lines - self._current_lines
+        d_score = score - self._current_score
+        d_agg_height = agg_height - self._current_agg_height
+        d_holes = holes - self._current_holes
+        d_bumpiness = bumpiness - self._current_bumpiness
+
+        reward = -0.001
+        if d_lines > 0:
+            reward += float(d_lines**2) * 5.0
+        if d_score > 0:
+            reward += min(d_score * 0.01, 1.0)
+        if d_agg_height != 0 or d_holes != 0 or d_bumpiness != 0:
+            reward -= 0.05 * d_agg_height
+            reward -= 0.5 * d_holes
+            reward -= 0.1 * d_bumpiness
+        if self._is_game_over:
+            reward -= 5.0
+
+        self._current_score = score
+        self._current_lines = lines
+        self._current_height = height
+        self._current_agg_height = agg_height
+        self._current_holes = holes
+        self._current_bumpiness = bumpiness
+        return reward
+
+    def _get_reward_survival_v2(self) -> float:
+        """Reward safe piece locks and lines while avoiding both stalling and fast suicide."""
+        score = int(self._score)
+        lines = int(self._number_of_lines)
+        height = int(self._board_height)
+        board = self._board
+        is_init = self._prev_board is None
+        board_changed = is_init or not np.array_equal(board, self._prev_board)
+
+        reward = 0.0
+        d_lines = lines - self._current_lines
+        if board_changed:
+            agg_height, holes, bumpiness = _board_metrics(board)
+            if not is_init:
+                d_agg_height = agg_height - self._current_agg_height
+                d_holes = holes - self._current_holes
+                d_bumpiness = bumpiness - self._current_bumpiness
+                reward += 0.5
+                reward -= 0.05 * d_agg_height
+                reward -= 0.5 * d_holes
+                reward -= 0.05 * d_bumpiness
+
+            self._prev_board = board
+            self._current_agg_height = agg_height
+            self._current_holes = holes
+            self._current_bumpiness = bumpiness
+
+        if d_lines > 0:
+            reward += float(d_lines**2) * 10.0
+        if self._is_game_over:
+            reward -= 10.0
+
+        self._current_score = score
+        self._current_lines = lines
+        self._current_height = height
+        return reward
+
+    def _get_custom_reward(self) -> float:
+        """Placeholder hook for experimental custom reward shaping."""
         self._current_score = self._score
         self._current_lines = self._number_of_lines
         self._current_height = self._board_height
+        return 0.0
 
-        return 420
+    def _get_reward(self) -> float:
+        """Return the reward for the current step according to reward_mode."""
+        custom_rewards = {
+            "survival_v1": self._get_reward_survival_v1,
+            "survival_v2": self._get_reward_survival_v2,
+            "custom": self._get_custom_reward,
+        }
+        if self._reward_mode in custom_rewards:
+            return custom_rewards[self._reward_mode]()
+        return super()._get_reward()
 
 
 gym.envs.registration.register(
@@ -133,20 +279,62 @@ gym.envs.registration.register(
 )
 
 
+class FrameSkip(gym.Wrapper):
+    """Repeat each action for `skip` steps, summing rewards and stopping early on done."""
+
+    def __init__(self, env: gym.Env, skip: int = 4, copy_obs: bool = False):
+        if skip < 1:
+            raise ValueError(f"skip must be >= 1, got {skip}")
+        super().__init__(env)
+        self.skip = skip
+        self._copy_obs = copy_obs
+
+    def reset(self, **kwargs):
+        obs, info = self.env.reset(**kwargs)
+        if self._copy_obs:
+            obs = obs.copy()
+        return obs, info
+
+    def step(self, action):
+        total_reward = 0.0
+        terminated = False
+        truncated = False
+        obs = None
+        info = {}
+        for _ in range(self.skip):
+            obs, reward, terminated, truncated, info = self.env.step(action)
+            total_reward += float(reward)
+            if terminated or truncated:
+                break
+        if self._copy_obs and obs is not None:
+            obs = obs.copy()
+        return obs, total_reward, terminated, truncated, info
+
+
 class Tetris(Environment):
     @staticmethod
     def make_env(
         level: int = 18,
+        reward_mode: str = "lines_height",
+        frame_skip: int = 1,
         copy_screen: bool = True,
         render_mode: str | None = None,
     ):
+        if reward_mode not in REWARD_MODES:
+            valid = ", ".join(sorted(REWARD_MODES))
+            raise ValueError(f"Unknown reward_mode {reward_mode!r}. Valid: {valid}")
         env = gym.make(
             "TetrisA-v4",
             level=level,
-            copy_screen=copy_screen,
+            reward_mode=reward_mode,
+            copy_screen=copy_screen and frame_skip == 1,
             render_mode=render_mode,
+            disable_env_checker=copy_screen and frame_skip > 1,
+            **REWARD_MODES[reward_mode],
         )
         env = JoypadSpace(env, actions.SIMPLE_MOVEMENT)
+        if frame_skip > 1:
+            env = FrameSkip(env, skip=frame_skip, copy_obs=copy_screen)
         return env
 
     @staticmethod

@@ -11,6 +11,7 @@ dependencies = [
     "nes-py>=9.0.1",
     "numpy>=2.0.0",
     "seaborn>=0.13.0",
+    "torch>=2.0.0",
 ]
 
 [tool.uv]

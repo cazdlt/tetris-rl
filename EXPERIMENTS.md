@@ -1,0 +1,313 @@
+# Bitácora de experimentación — Tetris RL
+
+Registro cronológico de experimentos, configuraciones y métricas observadas.
+
+## Entorno base
+
+- Python `3.14.8` (`requires-python = ">=3.13,<3.15"`)
+- `gymnasium==1.4.0`, `nes-py==9.0.1`, `gym-tetris==4.0.0`, `torch==2.16.0`, `numpy==2.5.5`
+- Repos embebidos `nes-py/` y `gym-tetris/` eliminados (commits `c509954` y `5cec8f0`).
+- Variantes de reward expuestas en `rl/environments/tetris.py` (`REWARD_MODES`). `TetrisGymEnv._get_reward()` despacha según `reward_mode`:
+  - `lines`: solo líneas completadas *(upstream)*.
+  - `score`: solo delta de puntaje *(upstream)*.
+  - `lines_height` *(default)*: líneas completadas − incremento de altura del tablero *(upstream)*.
+  - `score_height`: delta de puntaje − incremento de altura del tablero *(upstream)*.
+  - `all`: líneas + puntaje − incremento de altura *(upstream)*.
+  - `survival_v1`: shaping con deltas de tablero en RAM (`_board_metrics`: `aggregate_height`, `holes`, `bumpiness`), presión de tiempo por paso, bono cuadrático por líneas y penalización por game over.
+  - `survival_v2`: corrige el *reward hacking* de `survival_v1` (suicidio rápido + soft-drop): quita `-0.001`/frame y `d_score`, da `+0.5` al fijar cada pieza (no por frame → evita *stalling*), deltas simétricos de `holes`/`bumpiness`/`agg_height`, `+10.0 * d_lines²` y `-10.0` en `game_over`.
+  - `custom`: invoca `TetrisGymEnv._get_custom_reward()` (hook dummy retornando `0.0` para prototipos rápidos antes de versionarlos como `*_vN`).
+
+## Tracking de corridas (`JSONL`)
+
+- `ExperimentResults.save_jsonl(path, phase="train", metadata=...)` en `rl/experiment.py` guarda cada corrida en `runs/<exp>-<timestamp>-<phase>.jsonl` (ignorado en `.gitignore`).
+- Formato:
+  - Primera línea (`"type": "meta"`): experimento, fase, timestamp UTC, `total_episodes` y metadata (nivel, `reward_mode`, `seed`, `device`, `mean_loss`, `num_updates`, `buffer_size`).
+  - Una línea por episodio (`"type": "episode"`): `episode`, `last_reward`, `total_reward`, `length`, `elapsed_time`, `score`, `lines`, `solved`.
+
+## Experimento 1 — Baseline `DeepQAgent` (`lines_height`, nivel 18)
+
+**Fecha:** 2026-12-20
+**Script:** `main.py` (`seed=42`)
+**Dispositivo:** `cpu` *(MPS no disponible dentro del sandbox de ejecución)*
+
+### Configuración del agente (`rl/agents/deep_q_agent.py`)
+
+- Arquitectura: CNN Nature DQN sobre frame en escala de grises `84x84` (`uint8` en replay buffer, normalizado a `[0, 1]` en GPU/CPU).
+  - `Conv2d(1→32, 8x8, stride 4)` → `Conv2d(32→64, 4x4, stride 2)` → `Conv2d(64→64, 3x3, stride 1)` → `Linear(3136→512)` → `Linear(512→n_actions)`.
+- Técnicas incluidas:
+  - Experience Replay (`buffer_size=50_000`, `batch_size=32`, `min_buffer_size=500`).
+  - Target Network (sincronización dura cada `target_update_freq=500` updates).
+  - Double DQN (`double_dqn=True`).
+  - Huber loss (`SmoothL1Loss`) + gradient clipping (`max_grad_norm=10.0`).
+  - Optimizador Adam (`lr=1e-4`), `gamma=0.99`, `train_every=4`.
+  - Exploración ε-greedy con decaimiento `(1 - episode / total_episodes) ** 0.5`.
+
+### Parámetros de corrida
+
+- `reward_mode`: `lines_height`
+- `level`: `18`
+- `train`: `10` episodios, `max_steps=1000`
+- `test`: `2` episodios, `max_steps=1000`, greedy (`exploration_factor=0`)
+
+### Resultados de entrenamiento
+
+| Episodio | Return | Pasos | Score | Lines |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | -20.00 | 936 | 0 | 0 |
+| 1 | -20.00 | 788 | 0 | 0 |
+| 2 | -20.00 | 853 | 0 | 0 |
+| 3 | -19.00 | 526 | 0 | 0 |
+| 4 | -20.00 | 602 | 0 | 0 |
+| 5 | -20.00 | 733 | 0 | 0 |
+| 6 | -20.00 | 932 | 0 | 0 |
+| 7 | -20.00 | 727 | 2 | 0 |
+| 8 | -20.00 | 994 | 0 | 0 |
+| 9 | -17.00 | 1000 | 2 | 0 |
+
+- **Retorno promedio (train):** `-19.6`
+- **Pasos promedio (train):** `809.1`
+- **Tiempo promedio (train):** `4.19s / episodio` (~`193 steps/s` en CPU)
+- **Updates realizados:** `1898`
+- **Tamaño final del buffer:** `8091`
+- **Loss promedio (Huber):** `0.0181`
+
+### Resultados de evaluación (greedy)
+
+- **Retorno promedio (test):** `-19.0`
+- **Pasos promedio (test):** `443.0`
+- **Tiempo promedio (test):** `0.68s / episodio`
+
+### Observaciones
+
+- El pipeline completo ya funciona de extremo a extremo con reward real, terminal masking (`done`), métricas de `score` y `lines`, y updates estables (loss `0.0181`).
+- En `lines_height` con `0` líneas completadas, el retorno satura cerca de `-20` (la altura máxima del tablero). Por eso es difícil distinguir supervivencia útil de game over rápido.
+- 10 episodios / `8091` pasos son insuficientes para que una CNN sin frame-stacking ni entrenamiento largo aprenda a completar líneas en nivel 18.
+- Los `Score: 2` en episodios 7 y 9 vienen de soft-drop, no de líneas.
+
+### Comparación `cpu` vs `mps` (misma configuración, `seed=42`)
+
+| Dispositivo | Train avg (s/ep) | Pasos avg (train) | Throughput train | Test avg (s/ep) | Throughput test | Updates | Mean loss |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cpu` *(sandbox)* | 4.19s | 809.1 | ~193 steps/s | 0.68s | ~652 steps/s | 1898 | 0.0181 |
+| `mps` *(fuera de sandbox)* | 4.45s | 758.1 | ~171 steps/s | 1.20s | ~333 steps/s | 1771 | 0.0179 |
+
+- **Conclusión:** a esta escala (`batch_size=32`, 1 entorno, inferencia `batch=1`), **`mps` es ~12% más lento en train y ~49% más lento en test** que `cpu` por el overhead de transferencia CPU ↔ MPS en cada paso. `mps` solo convendría al aumentar `batch_size`, usar entornos vectorizados o una red más grande.
+
+### Próximos experimentos candidatos
+
+1. Correr fuera del sandbox para usar `mps` y medir la aceleración frente a CPU (`~193 steps/s`).
+2. Agregar **frame stacking** (4 frames) y **frame skipping** (repetir acción 2–4 frames) para que la red observe movimiento y la pieza actual con menos ruido.
+3. Recortar el ROI del tablero antes de redimensionar a `84x84` (hoy se comprime toda la pantalla NES `240x256`).
+4. Comparar `reward_mode`: `lines_height` vs `score_height` vs `all` (y evaluar penalización por game over / recompensa por sobrevivir o por drop).
+5. Probar nivel más bajo (`level=0` o `level=9`) antes de subir a `level=18`.
+6. Agregar opción de **prioritized experience replay** o **dueling DQN** y comparar contra este baseline.
+7. **RL asíncrono / vectorizado (pospuesto):** no cablear `AsyncVectorEnv` todavía; el cuello de botella actual es la señal de reward y la representación, no la velocidad (`~193 steps/s` en CPU). Revisitar cuando el agente complete líneas en 1 entorno, evaluando `VectorNESEmulator` de `nes-py 9.0.1` (sin overhead IPC de procesos Python) frente a `gymnasium.vector.AsyncVectorEnv`.
+
+## Experimento 2 — `DeepQAgent` escalado + reward `survival_v1` (nivel 9, `mps`)
+
+**Fecha:** 2026-12-20
+**Script:** `main.py` (`seed=42`)
+**Dispositivo:** `mps` *(fuera del sandbox)*
+**Estado:** finalizado (`21m31s`; lanzado con etiqueta `custom` antes de versionar el nombre como `survival_v1`, con la misma fórmula exacta).
+
+### Diseño del reward `survival_v1` (`TetrisGymEnv._get_reward_survival_v1`)
+
+- Objetivo: evitar el *stalling* (retrasar caída en `level=0`) y guiar hacia tablero plano sin huecos y limpieza de líneas.
+- Fórmula por paso usando deltas del tablero `20×10` en RAM (`_board_metrics`):
+  - `-0.001` por paso (presión de tiempo leve).
+  - `+5.0 * d_lines²` al completar líneas (`1 → +5`, `2 → +20`, `3 → +45`, `4 → +80`).
+  - `+min(0.01 * d_score, 1.0)` señal mínima de soft-drop sin eclipsar líneas.
+  - `-0.05 * Δagg_height`, `-0.5 * Δholes`, `-0.1 * Δbumpiness` (al bajar altura o eliminar huecos, el delta negativo suma recompensa positiva).
+  - `-5.0` en `game_over`.
+
+### Parámetros de corrida
+
+- `reward_mode`: `survival_v1` *(en el JSONL de esta corrida aparecerá como `custom`)*
+- `level`: `9`
+- `train`: `100` episodios, `max_steps=2000`
+- `test`: `5` episodios, `max_steps=2000`, greedy (`exploration_factor=0`)
+- `batch_size`: `128`, `buffer_size`: `100_000`, `min_buffer_size`: `2_000`, `target_update_freq`: `2_000`, `train_every`: `4`, `double_dqn`: `True`
+
+### Resultados
+
+- **Logs:** `runs/Tetris-DQN-custom-lvl9-20261220T054707Z-{train,test}.jsonl`
+- **Entrenamiento (100 episodios, `154,974` pasos):**
+  - Retorno promedio: **`-46.39`** (min `-62.98`, max `-27.40`)
+  - Pasos promedio: **`1549.7`** (`max_steps=2000` alcanzado solo en `5/100` episodios)
+  - Tiempo promedio: **`12.65s / ep`** (**`~122 steps/s`** en `mps` sin las optimizaciones post-Exp 2)
+  - Líneas totales: **`2`** (`ep 20`: `1` línea, `score=400`, `ret=-33.66`; `ep 88`: `1` línea, `score=400`, `ret=-32.72`)
+  - Updates: `38,244`, buffer: `100,000`, `mean_loss`: `0.0224`
+
+| Bloque | Retorno avg | Pasos avg | Líneas | Tiempo avg/ep |
+| --- | ---: | ---: | ---: | ---: |
+| `00-19` | -46.95 | 1595.0 | 0 | 11.2s |
+| `20-39` | -45.62 | 1431.5 | 1 | 11.2s |
+| `40-59` | -48.21 | 1690.2 | 0 | 13.8s |
+| `60-79` | -44.84 | 1619.1 | 0 | 14.1s |
+| `80-99` | -46.30 | 1412.9 | 1 | 12.9s |
+
+- **Evaluación greedy (5 episodios):**
+  - Retorno promedio: **`-39.80`** (min `-51.55`, max `-33.36`)
+  - Pasos promedio: **`1212.2`** (`4.07s / ep`, **`~298 steps/s`**)
+  - Líneas: **`0`** (`score`: `1–6` por soft-drop)
+
+### Observaciones
+
+- `survival_v1` **elimina el *stalling*** (`max_steps` solo 5/100) y rompe la meseta de `-20` de `lines_height`, dando un rango de señal claro (`-62.98` a `-27.40`).
+- La curva de retorno por bloque de 20 eps quedó prácticamente plana (`-46.95` → `-46.30`), confirmando que **1 solo frame `84×84` sin ROI, sin `NEXT` ni `frame_stack`** limita severamente el aprendizaje.
+- El tiempo por episodio subió de `11.2s` (eps `00-39`) a `14.1s` (eps `60-79`) al bajar `eps` y aumentar las llamadas `pick_action` (`batch=1`) en `mps`.
+- En `test` greedy el retorno promedio (`-39.80`) superó al de `train` (`-46.39`), señal de que el agente sí evitó errores extremos (menos huecos/altura) aunque aún no limpia líneas de forma consistente.
+
+## Roadmap de representación y arquitectura (acordado)
+
+- **Observación (solo píxeles, apto para juego en vivo/competitivo):**
+  - **Frame stacking (`frame_stack=4`)** en `ReplayBuffer` circular preasignado: almacena **1 frame `(84, 84)` `uint8` por transición** (~`705 MB` para `100_000` pasos, frente a `~5.6 GB` si se guardaran `state_stack` + `next_state_stack` duplicados) y arma los stacks al muestrear sin cruzar límites de episodio.
+  - **ROI crop (`use_roi=True`, `include_next_piece=True`):** tablero `obs[48:208, 96:176]` (`160×80`, `20×10` tiles de `8×8` px) redimensionado a `(84, 60)` + caja `NEXT` `obs[112:144, 192:224]` (`32×32`) redimensionada a `(24, 24)` en un lienzo `(84, 84)`.
+  - **Uso de RAM solo en entrenamiento:** `self._board` / `_board_metrics` se usan únicamente para el **reward shaping** (`survival_v1`). En inferencia en vivo el agente solo necesita el recorte de video.
+- **Arquitectura de red:**
+  1. Siguiente iteración: **Dueling DQN** (`DuelingQNetwork`, flag `dueling=True` ya implementado en `DeepQAgent`) — separa `V(s)` y `A(s, a)` sobre la misma CNN.
+  2. Después: **IMPALA CNN** (bloques residuales) para mayor capacidad espacial.
+  3. Luego: **PPO + entornos vectorizados** (`VectorNESEmulator` o `AsyncVectorEnv`).
+
+## Optimizaciones de performance (post-Experimento 2)
+
+Aplicadas sobre el código base (no activas en `task-25`, que ya corría con la versión anterior en memoria):
+
+- **Preprocesamiento CPU (`rl/agents/deep_q_agent.py`):**
+  - Recorte de `BOARD_ROI` (`160×80`) y `NEXT_PIECE_ROI` (`32×32`) **antes** de convertir a escala de grises (`13,824` px frente a `61,440`, **~4.4× menos píxeles**).
+  - Conversión a gris en enteros *fixed-point* (`uint16`) + *resize nearest-neighbor* en NumPy con tablas de índices cacheadas (`_RESIZE_INDEX_CACHE`), sin crear tensores PyTorch ni llamar `F.interpolate`.
+  - Medido: **`0.055 ms / frame`** (~18,000 frames/s en CPU).
+- **Caché de frame entre `pick_action` y `update_policy` (`rl/agents/deep_q_agent.py`):**
+  - Reutiliza `self._last_frame` si `old_state is self._last_state_ref`, reduciendo el preprocesamiento de **2 llamadas/paso a 1**.
+- **`ReplayBuffer.sample()` vectorizado (`rl/agents/deep_q_agent.py`):**
+  - `_gather_stacks()` arma `states` y `next_states` `(B, 4, 84, 84)` con *fancy indexing* y máscara booleana en NumPy respetando límites de episodio y *wrap-around*.
+  - Medido: **`1.52 ms / call`** para `batch_size=128` (`5000` frames en buffer).
+- **Caché de tablero en `survival_v1` (`rl/environments/tetris.py`):**
+  - Evita recalcular `_board_metrics(board)` cuando `self._board` no cambió respecto al paso previo (`np.array_equal`).
+- **`FrameSkip` (`rl/environments/tetris.py`, `main.py`):**
+  - Wrapper Gymnasium que repite la acción `skip` frames (`FRAME_SKIP = 4` en `main.py`, default `1` en `make_env`), reduciendo decisiones de red y llamadas a `pick_action`.
+  - **Restricción:** no usar `frame_skip=4` (o bajarlo a `1`–`2`) al subir a niveles rápidos (`level >= 18/19`), donde la gravedad impide corregir a tiempo si se repite la misma acción varios frames.
+- **Menor overhead por paso/update (`rl/agents/deep_q_agent.py`):**
+  - `_online_stack` preasignado `(1, frame_stack, 84, 84)` en lugar de `deque` + `np.stack` en cada `pick_action`.
+  - `optimizer.zero_grad(set_to_none=True)` en `_optimize_step()`.
+  - `DuelingQNetwork` disponible vía `arch="dueling"` / `dueling=True` y `ImpalaQNetwork` vía `arch="impala"` en `DeepQAgent`.
+- **Correcciones y utilidades pre-Experimento 3:**
+  - `Agent.reset_episode()` al inicio de `solve_episode()` y separación `dones` (`terminated`) vs. `episode_ends` (`terminated or truncated`) en `ReplayBuffer`.
+  - `torch.manual_seed(seed)` en `Experiment._reset_seeds`.
+  - `FrameSkip` copia solo el frame final (`copy_screen=False` dentro de `TetrisA-v4`).
+  - Schedule ε-greedy cambiado de cóncavo `(1 - ep/N)**0.5` a **lineal con piso** (`1.0 → 0.05` en el primer `70%`).
+  - Verificación de ROIs en frame real (`current_piece=Ih`, `next_piece=Sh`): `BOARD_ROI=(48, 208, 96, 176)` exacto (`y=0..6, x=24..54` tras recorte), `NEXT_PIECE_ROI=(112, 144, 192, 224)` centrado (`y=8..22, x=4..26`).
+  - Checkpointing `save()`/`load()` en `DeepQAgent`: `best.pt` solo `online_net` (`include_optimizer=False`, `~4.5–13 MB`), `final.pt` completo (`~18–53 MB`).
+
+### Benchmark `cpu` vs `mps` con configuración nueva (`frame_stack=4`, ROI + `NEXT`, `frame_skip=2`, `batch_size=128`, `train_every=4`, `eps=0.1`)
+
+| Arquitectura | `cpu` | `mps` | Aceleración |
+| --- | ---: | ---: | ---: |
+| `impala` | `5.5 steps/s` (72.88s / 400) | **`25.9 steps/s`** (15.47s / 400) | **`4.7×` a favor de `mps`** |
+| `dueling` | `47.6 steps/s` (8.41s / 400) | **`75.4 steps/s`** (5.30s / 400) | **`1.6×` a favor de `mps`** |
+
+- A diferencia del baseline (`batch_size=32`, 1 frame), con `frame_stack=4` y `batch_size=128` **`mps` supera ampliamente a `cpu`** en ambas arquitecturas.
+
+## Experimento 3 — `IMPALA` + `survival_v1` + `frame_stack=4` + ROI/NEXT (`level=9`, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-DQN-impala-survival_v1-lvl9-skip2-20261220T061502Z-{train,test}.jsonl`
+**Checkpoints:** `runs/Tetris-DQN-impala-survival_v1-lvl9-skip2-20261220T061502Z-{best,final}.pt`
+**Config:** `arch=impala`, `frame_skip=2`, `frame_stack=4`, `use_roi=True`, `include_next_piece=True`, `batch_size=128`, `buffer_size=100_000`, `min_buffer_size=2_000`, `target_update_freq=2_000`, `train_every=4`, `eps: 1.0 → 0.05` (lineal `70%`), `120` eps, `max_steps=1500`, `seed=42`.
+
+- **Train (`120` eps, `73,813` pasos, `22.91s / ep`, `~26 steps/s`):**
+  - Retorno promedio: **`-41.62`** (min `-61.02`, max `-21.12`)
+  - Pasos promedio: **`615.1`** (`715.2` en eps `000-023` → **`546.2`** en eps `096-119`)
+  - Score promedio: **`2.48`** (`0.4` → `4.3`), líneas totales: **`0`**
+  - Updates: `17,954`, buffer: `73,813`, `mean_loss`: `0.0285`
+- **Test greedy (`5` eps):**
+  - Retorno promedio: **`-35.83`** (mejor que Exp. 2 `-39.80` y Exp. 4 `-39.37`)
+  - Pasos promedio: **`501.6`**, `score=0`, `lines=0`
+
+| Bloque | Retorno avg | Pasos avg | Score avg | Líneas |
+| --- | ---: | ---: | ---: | ---: |
+| `000-023` | -42.14 | 715.2 | 0.4 | 0 |
+| `024-047` | -42.86 | 664.5 | 1.1 | 0 |
+| `048-071` | -42.57 | 593.3 | 3.1 | 0 |
+| `072-095` | -38.50 | 556.3 | 4.3 | 0 |
+| `096-119` | -42.04 | 546.2 | 3.5 | 0 |
+
+## Experimento 4 — `Dueling DQN` + `survival_v1` + `frame_stack=4` + ROI/NEXT (`level=9`, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-DQN-dueling-survival_v1-lvl9-skip2-20261220T070110Z-{train,test}.jsonl`
+**Checkpoints:** `runs/Tetris-DQN-dueling-survival_v1-lvl9-skip2-20261220T070110Z-{best,final}.pt`
+**Config:** idéntica a Exp. 3 salvo `arch=dueling`, `200` eps.
+
+- **Train (`200` eps, `125,719` pasos, `7.55s / ep`, `~77 steps/s`):**
+  - Retorno promedio: **`-43.43`** (min `-61.91`, max `-22.27`)
+  - Pasos promedio: **`628.6`** (`706.3` en eps `000-039` → **`517.1`** en eps `160-199`)
+  - Score promedio: **`3.73`**, líneas totales: **`1`** (`ep 14`, `score=400`, `ret=-41.63`, `steps=963`)
+  - Updates: `30,930`, buffer: `100,000`, `mean_loss`: `0.0305`
+- **Test greedy (`5` eps):**
+  - Retorno promedio: **`-39.37`** (`min -46.96`, `max -26.42`)
+  - Pasos promedio: **`389.0`**, **`score avg=11.4`** (`5–21` soft-drop), `lines=0`
+
+| Bloque | Retorno avg | Pasos avg | Score avg | Líneas |
+| --- | ---: | ---: | ---: | ---: |
+| `000-039` | -44.31 | 706.3 | 10.4 | 1 |
+| `040-079` | -43.67 | 691.2 | 0.6 | 0 |
+| `080-119` | -43.18 | 682.3 | 1.1 | 0 |
+| `120-159` | -41.71 | 546.1 | 3.0 | 0 |
+| `160-199` | -44.31 | 517.1 | 3.5 | 0 |
+
+### Diagnóstico crítico (Exp. 3 y Exp. 4): *reward hacking* hacia suicidio rápido
+
+- En **ambas** arquitecturas el agente **redujo la duración del episodio** al bajar `eps`:
+  - `IMPALA`: `715 → 546` pasos en train (`501.6` en test).
+  - `Dueling`: `706 → 517` pasos en train (**`389.0` en test**, con `score=11.4` por soft-drop y `ep 2` alcanzando `ret=-26.42` en solo `360` pasos).
+- **Causa raíz en `survival_v1`:** casi todas las transiciones sin líneas daban retorno **neto negativo** (`-0.001`/frame + `Δagg_height`/`Δholes`/`Δbumpiness` al fijar pieza). Al no conocer aún cómo hacer líneas, la forma óptima de maximizar el retorno con `survival_v1` fue **hacer soft-drop y morir rápido con una columna limpia** (pagar `-5.0` pronto y evitar acumular `-0.001` y altura durante `700+` pasos).
+- **Decisión:** no seguir escalando `survival_v1`; crear **`survival_v2`** para invertir ese incentivo antes de correr Exp. 5 y Exp. 6.
+
+## Experimento 5 — `Dueling DQN` + `survival_v2` (`level=9`, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-DQN-dueling-survival_v2-lvl9-skip2-20261220T072749Z-{train,test}.jsonl`
+**Checkpoints:** `runs/Tetris-DQN-dueling-survival_v2-lvl9-skip2-20261220T072749Z-{best,final}.pt`
+**Config:** `arch=dueling`, `reward_mode=survival_v2`, `frame_skip=2`, `frame_stack=4`, `use_roi=True`, `include_next_piece=True`, `batch_size=128`, `buffer_size=100_000`, `min_buffer_size=2_000`, `target_update_freq=2_000`, `train_every=4`, `eps: 1.0 → 0.05` (`70%`), `200` eps, `max_steps=1500`, `seed=42`.
+
+- **Train (`200` eps, `7.14s / ep`, `~77 steps/s`):**
+  - Retorno promedio: **`-38.69`** (min `-59.90`, max `-21.45`), pasos avg: **`597.9`**, score avg: `2.69`, líneas totales: **`0`**
+  - Updates: `29,396`, buffer: `100,000`, `mean_loss`: `0.0339`
+- **Test greedy (`5` eps):**
+  - Retorno promedio: **`-36.64`** (min `-44.45`, max `-31.95`), pasos avg: **`369.6`**, score avg: `4.4`, líneas: **`0`**
+
+## Experimento 6 — `IMPALA` + `survival_v2` + `train_every=8` (`level=9`, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-DQN-impala-survival_v2-lvl9-skip2-20261220T075152Z-{train,test}.jsonl`
+**Checkpoints:** `runs/Tetris-DQN-impala-survival_v2-lvl9-skip2-20261220T075152Z-{best,final}.pt`
+**Config:** idéntica a Exp. 5 salvo `arch=impala`, `train_every=8`, `150` eps.
+
+- **Train (`150` eps, `12.35s / ep`, `~45 steps/s` — `1.7×` más rápido que `train_every=4`):**
+  - Retorno promedio: **`-38.02`** (min `-54.75`, max `-20.55`), pasos avg: **`595.1`**, score avg: `2.33`, líneas totales: **`0`**
+  - Updates: `10,908`, buffer: `89,261`, `mean_loss`: `0.0380`
+- **Test greedy (`5` eps):**
+  - Retorno promedio: **`-29.27`** (mejor test de la serie; `ep 4`: **`-18.35`** en `457` pasos), pasos avg: **`455.4`**, score avg: `0.2`, líneas: **`0`**
+
+## Resumen comparativo (Exp. 1 – 6)
+
+| Exp | Arquitectura | Reward | `skip` | `train_every` | Eps | Train ret avg | Test ret avg (greedy) | Pasos test avg | Líneas (train/test) | Throughput |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | `Nature` (1 frame) | `lines_height` | 1 | 4 | 10 | `-19.60` | `-19.00` | `443.0` | `0 / 0` | `~193 steps/s` *(cpu)* |
+| 2 | `Nature` (1 frame) | `survival_v1` | 1 | 4 | 100 | `-46.39` | `-39.80` | `1212.2` | `2 / 0` | `~122 steps/s` *(mps)* |
+| 3 | `IMPALA` (`stack=4`, ROI) | `survival_v1` | 2 | 4 | 120 | `-41.62` | `-35.83` | `501.6` | `0 / 0` | `~26 steps/s` *(mps)* |
+| 4 | `Dueling` (`stack=4`, ROI) | `survival_v1` | 2 | 4 | 200 | `-43.43` | `-39.37` | `389.0` | `1 / 0` | `~77 steps/s` *(mps)* |
+| 5 | `Dueling` (`stack=4`, ROI) | `survival_v2` | 2 | 4 | 200 | `-38.69` | `-36.64` | `369.6` | `0 / 0` | `~77 steps/s` *(mps)* |
+| 6 | **`IMPALA`** (`stack=4`, ROI) | `survival_v2` | 2 | **8** | 150 | **`-38.02`** | **`-29.27`** | `455.4` | `0 / 0` | `~45 steps/s` *(mps)* |
+
+### Conclusiones de la tanda nocturna
+
+1. **`IMPALA` ganó consistentemente** frente a `Dueling` y `Nature` en retorno de `test` greedy en ambos rewards (`-35.83` vs `-39.37` en `v1`; **`-29.27` vs `-36.64`** en `v2`).
+2. **`train_every=8` en `IMPALA` aceleró `1.7×` (`26 → 45 steps/s`)** sin degradar (de hecho mejoró) el resultado de evaluación.
+3. **Por qué aún no se estabilizan líneas (`3` líneas en `~780` episodios totales):**
+   - Aunque `survival_v2` eliminó el `-0.001`/frame y el `d_score`, la suma de penalizaciones de tablero (`-0.5 * Δholes`, `-0.05 * Δagg_height`, `-0.05 * Δbumpiness`) sigue superando al `+0.5` por pieza fijada (`ret ≈ -28` de tablero + `-10` de `game_over` = `-38`). Por eso apilar una columna limpia sin huecos y morir en `~450` pasos sigue dando mejor retorno (`-18.35`) que jugar más tiempo (`-38`).
+   - **Decisión:** no lanzar más corridas nocturnas idénticas ("lanzar por lanzar"). El siguiente salto requiere cambiar **estructura del problema**, no solo tiempo de entrenamiento:
+     1. **Reward de completitud de fila / positivo por pieza (`survival_v3`):** premiar `max(sum(row)/10)²` o un bono por pieza fijada > penalización media para que sobrevivir y llenar filas sea estrictamente mejor que apilar verticalmente.
+     2. **PPO + entornos vectorizados (`VectorNESEmulator` / `AsyncVectorEnv`):** multiplicar throughput `8×–16×` para descubrir líneas en minutos.
+     3. **Macro-acciones / *curriculum* en `level=0`:** reducir el crédito temporal de `~60` decisiones/pieza.

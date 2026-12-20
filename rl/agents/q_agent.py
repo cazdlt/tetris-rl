@@ -17,6 +17,9 @@ class QAgent(Agent):
         # this only works for Discrete spaces, generalize?
         self.Q = np.zeros([*self.n_states, *n_actions])
 
+    def reset_episode(self) -> None:
+        pass
+
     def pick_action(self, current_state, exploration_factor=0):
         p = random.uniform(0, 1)
         if (p < exploration_factor) or np.sum(self.Q[current_state, :]) == 0:
@@ -25,7 +28,15 @@ class QAgent(Agent):
             action = np.argmax(self.Q[current_state, :])
         return int(action)
 
-    def update_policy(self, old_state, action, new_state, reward):
+    def update_policy(
+        self,
+        old_state,
+        action,
+        new_state,
+        reward,
+        done: bool = False,
+        truncated: bool = False,
+    ):
         self.Q[old_state, action] = (1 - self.alpha) * self.Q[
             old_state, action
         ] + self.alpha * (reward + self.gamma * np.max(self.Q[new_state, :]))
