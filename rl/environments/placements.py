@@ -211,16 +211,16 @@ def _extract_waypoints(
     if len(full_path) <= 2:
         return tuple(full_path[1:])
 
-    # Keep only points where movement changes between horizontal/rot and vertical drop
-    # so the closed-loop executor smoothly drops, tucks, and rotates without stalling.
+    # Keep points where movement transitions between drop, lateral slide, or rotation
+    # so the closed-loop executor preserves exact move-before-rotate / tuck ordering.
     waypoints: list[tuple[int, int, int]] = []
     for i in range(1, len(full_path) - 1):
-        px, py, pori = full_path[i - 1]
+        _px, py, pori = full_path[i - 1]
         cx, cy, cori = full_path[i]
-        nx, ny, nori = full_path[i + 1]
-        prev_is_drop = py != cy and px == cx and pori == cori
-        next_is_drop = cy != ny and cx == nx and cori == nori
-        if prev_is_drop != next_is_drop:
+        _nx, ny, nori = full_path[i + 1]
+        prev_kind = 0 if py != cy else (1 if pori != cori else 2)
+        next_kind = 0 if cy != ny else (1 if cori != nori else 2)
+        if prev_kind != next_kind:
             waypoints.append((cx, cy, cori))
     waypoints.append(full_path[-1])
     return tuple(waypoints)
@@ -267,7 +267,8 @@ def enumerate_placements(
         #    align at the top first and only slide at lower y for genuine tucks/spins.
         can_move_laterally = True
         if max_moves_per_drop is not None:
-            budget = (y - spawn_y + 1) * max_moves_per_drop
+            # Reserve 1 step before each gravity tick so a piece never locks mid-move.
+            budget = (y - spawn_y + 1) * max_moves_per_drop - 1
             can_move_laterally = (lat + 1) <= budget
 
         if can_move_laterally:

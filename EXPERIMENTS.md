@@ -528,4 +528,5 @@ Revisión completa de los bucles de entrenamiento, reward shaping, agentes y che
     - `ep 361–400`: **`avg_ret=-0.53`, `pcs=32.2`, `avg_lines=1.20`** *(aún en ascenso al terminar)*
 - **Evaluación greedy (`5` eps, `seed=1042..1046`):**
   - **Retorno promedio: `+1.44`**, **piezas promedio: `38.4`**, **líneas promedio: `2.20` (`11` líneas totales, `max=4` en un episodio)** — primer agente en toda la bitácora que limpia líneas de forma consistente en `test` greedy (Exp. 1–13 sacaron `0` líneas en test).
+  - **Rollouts verificados en vivo (GUI NES, `final.pt`, greedy):** `seed=1042`: `45` piezas, `4` líneas, `score=2043`, `ret=+5.50`; `seed=1043`: `42` piezas, `3` líneas, `score=1399`, `ret=+2.20`; `seed=1044`: `35` piezas, `2` líneas, `score=997`, `ret=+0.50`.
 - **Lectura clave:** la combinación **Afterstate CNN `20×10` + BFS (*tucks/spins*) + Double-TD** aprendió sola a evitar huecos y limpiar líneas **sin ningún reward shaping manual**, con solo `11.3k` piezas (`12 min`) y todavía lejos de saturar.
