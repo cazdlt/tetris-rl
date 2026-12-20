@@ -57,6 +57,16 @@ REWARD_MODES: dict[str, dict[str, bool]] = {
         "reward_lines": False,
         "penalize_height": False,
     },
+    "survival_v3": {
+        "reward_score": False,
+        "reward_lines": False,
+        "penalize_height": False,
+    },
+    "survival_v4": {
+        "reward_score": False,
+        "reward_lines": False,
+        "penalize_height": False,
+    },
     "custom": {
         "reward_score": False,
         "reward_lines": False,
@@ -82,6 +92,12 @@ def _board_metrics(board: np.ndarray) -> tuple[int, int, int]:
     return aggregate_height, holes, bumpiness
 
 
+def _row_completion_potential(board: np.ndarray) -> float:
+    """Return sum of squared row fill ratios to reward concentrating blocks in the same rows."""
+    counts = (board != 239).sum(axis=1).astype(np.float32)
+    return float(np.sum((counts / 10.0) ** 2))
+
+
 class TetrisGymEnv(BaseTetrisEnv):
     def __init__(
         self,
@@ -99,6 +115,7 @@ class TetrisGymEnv(BaseTetrisEnv):
         self._current_agg_height = 0
         self._current_holes = 0
         self._current_bumpiness = 0
+        self._current_row_potential = 0.0
         self._prev_board: np.ndarray | None = None
         super().__init__(*args, render_mode=render_mode, **kwargs)
 
@@ -155,6 +172,7 @@ class TetrisGymEnv(BaseTetrisEnv):
         self._current_agg_height = 0
         self._current_holes = 0
         self._current_bumpiness = 0
+        self._current_row_potential = 0.0
         self._prev_board = None
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
@@ -253,6 +271,84 @@ class TetrisGymEnv(BaseTetrisEnv):
         self._current_height = height
         return reward
 
+    def _get_reward_survival_v3(self) -> float:
+        """Reward horizontal row completion and safe locks so filling rows beats vertical stacking."""
+        score = int(self._score)
+        lines = int(self._number_of_lines)
+        height = int(self._board_height)
+        board = self._board
+        is_init = self._prev_board is None
+        board_changed = is_init or not np.array_equal(board, self._prev_board)
+
+        reward = 0.0
+        d_lines = lines - self._current_lines
+        if board_changed:
+            agg_height, holes, bumpiness = _board_metrics(board)
+            row_potential = _row_completion_potential(board)
+            if not is_init:
+                d_row_potential = row_potential - self._current_row_potential
+                d_holes = holes - self._current_holes
+                d_bumpiness = bumpiness - self._current_bumpiness
+                reward += 0.2
+                reward += 4.0 * d_row_potential
+                reward -= 0.3 * d_holes
+                reward -= 0.03 * d_bumpiness
+
+            self._prev_board = board
+            self._current_agg_height = agg_height
+            self._current_holes = holes
+            self._current_bumpiness = bumpiness
+            self._current_row_potential = row_potential
+
+        if d_lines > 0:
+            reward += float(d_lines**2) * 10.0
+        if self._is_game_over:
+            reward -= 5.0
+
+        self._current_score = score
+        self._current_lines = lines
+        self._current_height = height
+        return reward
+
+    def _get_reward_survival_v4(self) -> float:
+        """Balance horizontal row completion with stronger hole avoidance and bigger line bonuses."""
+        score = int(self._score)
+        lines = int(self._number_of_lines)
+        height = int(self._board_height)
+        board = self._board
+        is_init = self._prev_board is None
+        board_changed = is_init or not np.array_equal(board, self._prev_board)
+
+        reward = 0.0
+        d_lines = lines - self._current_lines
+        if board_changed:
+            agg_height, holes, bumpiness = _board_metrics(board)
+            row_potential = _row_completion_potential(board)
+            if not is_init:
+                d_row_potential = row_potential - self._current_row_potential
+                d_holes = holes - self._current_holes
+                d_bumpiness = bumpiness - self._current_bumpiness
+                reward += 0.3
+                reward += 2.0 * d_row_potential
+                reward -= 0.5 * d_holes
+                reward -= 0.05 * d_bumpiness
+
+            self._prev_board = board
+            self._current_agg_height = agg_height
+            self._current_holes = holes
+            self._current_bumpiness = bumpiness
+            self._current_row_potential = row_potential
+
+        if d_lines > 0:
+            reward += float(d_lines**2) * 15.0
+        if self._is_game_over:
+            reward -= 5.0
+
+        self._current_score = score
+        self._current_lines = lines
+        self._current_height = height
+        return reward
+
     def _get_custom_reward(self) -> float:
         """Placeholder hook for experimental custom reward shaping."""
         self._current_score = self._score
@@ -265,6 +361,8 @@ class TetrisGymEnv(BaseTetrisEnv):
         custom_rewards = {
             "survival_v1": self._get_reward_survival_v1,
             "survival_v2": self._get_reward_survival_v2,
+            "survival_v3": self._get_reward_survival_v3,
+            "survival_v4": self._get_reward_survival_v4,
             "custom": self._get_custom_reward,
         }
         if self._reward_mode in custom_rewards:
@@ -336,6 +434,37 @@ class Tetris(Environment):
         if frame_skip > 1:
             env = FrameSkip(env, skip=frame_skip, copy_obs=copy_screen)
         return env
+
+    @staticmethod
+    def make_vector_env(
+        num_envs: int,
+        level: int = 18,
+        reward_mode: str = "lines_height",
+        frame_skip: int = 1,
+        max_steps: int | None = None,
+        shared_memory: bool = True,
+    ) -> gym.vector.AsyncVectorEnv:
+        """Create an AsyncVectorEnv running `num_envs` independent Tetris instances."""
+        if num_envs < 1:
+            raise ValueError(f"num_envs must be >= 1, got {num_envs}")
+
+        def _make_one():
+            env = Tetris.make_env(
+                level=level,
+                reward_mode=reward_mode,
+                frame_skip=frame_skip,
+                copy_screen=True,
+                render_mode=None,
+            )
+            if max_steps is not None:
+                env = gym.wrappers.TimeLimit(env, max_episode_steps=max_steps)
+            return env
+
+        return gym.vector.AsyncVectorEnv(
+            [_make_one for _ in range(num_envs)],
+            shared_memory=shared_memory,
+            autoreset_mode=gym.vector.AutoresetMode.NEXT_STEP,
+        )
 
     @staticmethod
     def solve_condition(_: EpisodeResults):

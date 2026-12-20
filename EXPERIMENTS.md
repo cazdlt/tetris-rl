@@ -15,6 +15,8 @@ Registro cronológico de experimentos, configuraciones y métricas observadas.
   - `all`: líneas + puntaje − incremento de altura *(upstream)*.
   - `survival_v1`: shaping con deltas de tablero en RAM (`_board_metrics`: `aggregate_height`, `holes`, `bumpiness`), presión de tiempo por paso, bono cuadrático por líneas y penalización por game over.
   - `survival_v2`: corrige el *reward hacking* de `survival_v1` (suicidio rápido + soft-drop): quita `-0.001`/frame y `d_score`, da `+0.5` al fijar cada pieza (no por frame → evita *stalling*), deltas simétricos de `holes`/`bumpiness`/`agg_height`, `+10.0 * d_lines²` y `-10.0` en `game_over`.
+  - `survival_v3`: potencial de completitud horizontal `4.0 * sum((cells_r / 10)²)` al fijar pieza + `+0.2` lock bonus, `-0.3 * Δholes`, `-0.03 * Δbumpiness` (sin `Δagg_height`, sin `d_score`, sin penalty/frame), `+10.0 * d_lines²` y `-5.0` en `game_over`.
+  - `survival_v4`: ajuste sobre `v3` tras observar exceso de huecos tapados (`holes=54` en Exp. 7): baja `row_potential` a `2.0`, sube penalización de `Δholes` a `-0.5`, sube `lock_bonus` a `+0.3`, `Δbumpiness` `-0.05`, y líneas `+15.0 * d_lines²`.
   - `custom`: invoca `TetrisGymEnv._get_custom_reward()` (hook dummy retornando `0.0` para prototipos rápidos antes de versionarlos como `*_vN`).
 
 ## Tracking de corridas (`JSONL`)
@@ -292,14 +294,18 @@ Aplicadas sobre el código base (no activas en `task-25`, que ya corría con la 
 
 ## Resumen comparativo (Exp. 1 – 6)
 
-| Exp | Arquitectura | Reward | `skip` | `train_every` | Eps | Train ret avg | Test ret avg (greedy) | Pasos test avg | Líneas (train/test) | Throughput |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | `Nature` (1 frame) | `lines_height` | 1 | 4 | 10 | `-19.60` | `-19.00` | `443.0` | `0 / 0` | `~193 steps/s` *(cpu)* |
-| 2 | `Nature` (1 frame) | `survival_v1` | 1 | 4 | 100 | `-46.39` | `-39.80` | `1212.2` | `2 / 0` | `~122 steps/s` *(mps)* |
-| 3 | `IMPALA` (`stack=4`, ROI) | `survival_v1` | 2 | 4 | 120 | `-41.62` | `-35.83` | `501.6` | `0 / 0` | `~26 steps/s` *(mps)* |
-| 4 | `Dueling` (`stack=4`, ROI) | `survival_v1` | 2 | 4 | 200 | `-43.43` | `-39.37` | `389.0` | `1 / 0` | `~77 steps/s` *(mps)* |
-| 5 | `Dueling` (`stack=4`, ROI) | `survival_v2` | 2 | 4 | 200 | `-38.69` | `-36.64` | `369.6` | `0 / 0` | `~77 steps/s` *(mps)* |
-| 6 | **`IMPALA`** (`stack=4`, ROI) | `survival_v2` | 2 | **8** | 150 | **`-38.02`** | **`-29.27`** | `455.4` | `0 / 0` | `~45 steps/s` *(mps)* |
+| Exp | Arquitectura | Reward | `skip` | `train_every` | Eps | Duración | Train ret avg | Test ret avg (greedy) | Pasos test avg | Líneas (train/test) | Throughput |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | `Nature` (1 frame) | `lines_height` | 1 | 4 | 10 | `~0.8m` | `-19.60` | `-19.00` | `443.0` | `0 / 0` | `~193 steps/s` *(cpu)* |
+| 2 | `Nature` (1 frame) | `survival_v1` | 1 | 4 | 100 | `21.5m` | `-46.39` | `-39.80` | `1212.2` | `2 / 0` | `~122 steps/s` *(mps)* |
+| 3 | `IMPALA` (`stack=4`, ROI) | `survival_v1` | 2 | 4 | 120 | `~46.0m` | `-41.62` | `-35.83` | `501.6` | `0 / 0` | `~26 steps/s` *(mps)* |
+| 4 | `Dueling` (`stack=4`, ROI) | `survival_v1` | 2 | 4 | 200 | `~25.4m` | `-43.43` | `-39.37` | `389.0` | `1 / 0` | `~77 steps/s` *(mps)* |
+| 5 | `Dueling` (`stack=4`, ROI) | `survival_v2` | 2 | 4 | 200 | `~24.1m` | `-38.69` | `-36.64` | `369.6` | `0 / 0` | `~77 steps/s` *(mps)* |
+| 6 | `IMPALA` (`stack=4`, ROI) | `survival_v2` | 2 | 8 | 150 | `~31.2m` | `-38.02` | `-29.27` | `455.4` | `0 / 0` | `~45 steps/s` *(mps)* |
+| 7 | `Nature` (`stack=4`, ROI) | `survival_v3` | 2 | 4 | 120 | `14.7m` | `-8.35` | `-12.28` | `488.2` | `1 / 0` | `~93 steps/s` *(mps)* |
+| 8 | `Nature` (`stack=4`, ROI, `e=8`) | `survival_v3` | 2 | 4 | 240 | `20.7m` | `-9.85` | `-13.80` *(audit)* | `407.8` | `0 / 0` | `~112 steps/s` *(mps)* |
+| 9 | **`PPO Nature`** (`stack=4`, ROI, `e=8`) | `survival_v3` | 2 | `128×8` | 179 | **`4.2m`** | `-8.82` | `-14.64` | `613.4` | **`2 / 0`** | **`~523 steps/s`** *(mps)* |
+| 10 | **`PPO Nature`** (`stack=4`, ROI, `e=8`) | `survival_v4` | 2 | `128×8` | 172 | **`4.1m`** | `-24.12` | `-18.89` | `443.0` | `1 / 0` | **`~529 steps/s`** *(mps)* |
 
 ### Conclusiones de la tanda nocturna
 
@@ -311,3 +317,78 @@ Aplicadas sobre el código base (no activas en `task-25`, que ya corría con la 
      1. **Reward de completitud de fila / positivo por pieza (`survival_v3`):** premiar `max(sum(row)/10)²` o un bono por pieza fijada > penalización media para que sobrevivir y llenar filas sea estrictamente mejor que apilar verticalmente.
      2. **PPO + entornos vectorizados (`VectorNESEmulator` / `AsyncVectorEnv`):** multiplicar throughput `8×–16×` para descubrir líneas en minutos.
      3. **Macro-acciones / *curriculum* en `level=0`:** reducir el crédito temporal de `~60` decisiones/pieza.
+
+### Auditoría visual y de acciones (checkpoints `final.pt`, seeds `100–104`, evaluados bajo `survival_v2`)
+
+| Modelo | `ret` | `steps` | `locks` | `holes` | `bump` | `max_row` | Acciones dominantes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `Exp3 IMPALA v1` | `-31.40` | `473.4` | `10.8` | `41.2` | `39.6` | `4.0` | `NOOP 65%`, `B 19%` |
+| `Exp4 Dueling v1` | `-36.81` | `428.4` | `14.0` | `53.8` | `28.4` | `5.6` | `down 37%`, `right 23%` |
+| `Exp5 Dueling v2` | `-37.73` | `480.6` | **`15.0`** | `55.6` | `33.2` | **`6.6`** | `down 36%`, `left 18%`, `right 14%` |
+| `Exp6 IMPALA v2` | `-28.57` | `490.2` | `11.2` | `36.2` | `40.6` | `4.4` | `B 63%`, `NOOP 24%` |
+
+- **Hallazgo:** **`IMPALA` no ganó por jugar mejor Tetris**, sino por explotar el *reward hack* más agresivamente: spameó `NOOP`/`B` (`84–87%`) dejando caer piezas en una columna vertical central (`11` locks, `max_row=4.0–4.4`).
+- `Exp5 Dueling v2` sí repartió piezas horizontalmente (`left+right=32%`, hasta `20` locks / `max_row=7`), pero `survival_v2` lo castigó peor (`-28.50` vs `-20.50` del pilar).
+- **Verificación de `survival_v3` sobre esos mismos episodios:**
+  - `Exp5 Dueling v2 (spread, seed=102)`: **`+0.76`** (`row_pot*4 = +15.20`)
+  - `Exp6 IMPALA v2 (pillar, seed=103)`: **`-5.12`** (`row_pot*4 = +5.28`)
+
+## Experimento 7 — `Nature` + `survival_v3` (prueba corta de señal, `level=9`, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-DQN-nature-survival_v3-lvl9-skip2-20261220T153949Z-{train,test}.jsonl`
+**Checkpoints:** `runs/Tetris-DQN-nature-survival_v3-lvl9-skip2-20261220T153949Z-{best,final}.pt`
+**Duración:** `14.73m` (`873.5s` train + `10.0s` test)
+
+- **Train (`120` eps, `80,946` pasos, `7.27s / ep`, `~86–99 steps/s`):**
+  - Retorno promedio: **`-8.35`**, pasos avg: **`674.6`**, **`lines=1`** (`ep 79`: `score=401`, **`ret=+10.27`**, `steps=1014`).
+  - Por bloque (24 eps): `000-023: -8.14`, `024-047: -8.91`, `048-071: -6.68`, `072-095: -8.28` (`1` línea), `096-119: -9.75`.
+  - Updates: `19,737`, buffer: `80,946`, `mean_loss`: `0.0141`.
+- **Auditoría `final.pt` / `best.pt` (seeds `100–104`, bajo `survival_v3`):**
+  - `final.pt`: `ret=-10.45`, `steps=601.6`, `locks=14.8`, `holes=54.2`, `bump=31.0`, `max_row=6.2`. Acciones: **`NOOP 21%, A 14%, B 27%, right 12%, left 11%, down 15%`**.
+  - `best.pt` (`ep 79`): `ret=-9.74`, `steps=646.6`, `locks=14.8`, `holes=52.6`, `bump=29.6`, `max_row=6.0`. Acciones: **`NOOP 19%, A 22%, B 19%, right 12%, left 16%, down 12%`**.
+- **Lectura clave:** **`survival_v3` rompió completamente el colapso a pilar `NOOP`/`B` de `IMPALA v1/v2`** — la política usa las 6 acciones de forma equilibrada y reparte piezas a lo ancho (`max_row=6.0–6.2`, `locks=14.8`), aunque todavía faltan más muestras/pasos para limpiar líneas de forma consistente.
+
+## Experimento 8 — DQN vectorizado (`num_envs=8`, `Nature`, `survival_v3`, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-DQN-nature-survival_v3-lvl9-skip2-20261220T155525Z-train.jsonl`
+**Checkpoints:** `runs/Tetris-DQN-nature-survival_v3-lvl9-skip2-20261220T155525Z-{best,final}.pt`
+**Duración:** `20.65m` (`1239.2s` train; `test()` falló por un bug de 1 línea en `pick_action` usando `_online_stack` completo en vez de `_online_stack[:1]`, ya corregido).
+
+- **Train (`240` eps, `~109–124 steps/s` — `~1.3×` frente a 1 env):**
+  - Retorno promedio: **`-9.85`**, pasos avg: **`557.7`**, líneas totales: **`0`**, updates: `33,291`, `mean_loss`: `0.0168`.
+- **Auditoría `final.pt` (seeds `100–104`, bajo `survival_v3`):**
+  - `ret=-13.80`, `steps=407.8`, `locks=12.4`, `holes=54.6`, `bump=23.0`, `max_row=4.8`, `score=13.0`.
+  - Acciones: **`right 52%, down 22%, NOOP 10%, A 6%, left 6%, B 5%`** (colapsó hacia la pared derecha + `down`).
+
+## Experimento 9 — `PPOAgent` (`num_envs=8`, `Nature`, `survival_v3`, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-PPO-nature-survival_v3-lvl9-skip2-e8-20261220T161644Z-{train,test}.jsonl`
+**Checkpoints:** `runs/Tetris-PPO-nature-survival_v3-lvl9-skip2-e8-20261220T161644Z-{best,final}.pt`
+**Duración:** **`4.15m`** (`236.3s` train + `12.7s` test)
+
+- **Train (`122,880` steps, `120` updates, `179` eps, **`523 steps/s`** — `5.7×` más rápido que DQN 1-env y `4.7×` vs. DQN `e=8`):**
+  - Retorno avg: **`-8.82`**, pasos avg: **`668.8`**, **`lines=2`**, entropía final: **`1.68`** *(casi uniforme; `log(6)=1.79`)*, `kl=0.0000`.
+- **Test greedy (`5` eps):** `ret=-14.64`, `steps=613.4`, `lines=0`.
+- **Auditoría `final.pt` (seeds `100–104`):** `ret=-15.91`, `steps=581.0`, `locks=13.6`, `holes=67.6`, `bump=23.2`, `max_row=5.4`. Acciones: **`left 62%, A 26%, right 10%, NOOP 3%`**.
+
+## Experimento 10 — `PPOAgent` (`num_envs=8`, `Nature`, `survival_v4`, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-PPO-nature-survival_v4-lvl9-skip2-e8-20261220T162059Z-{train,test}.jsonl`
+**Checkpoints:** `runs/Tetris-PPO-nature-survival_v4-lvl9-skip2-e8-20261220T162059Z-{best,final}.pt`
+**Duración:** **`4.06m`** (`234.7s` train + `9.0s` test)
+
+- **Train (`122,880` steps, `120` updates, `172` eps, **`529 steps/s`**):**
+  - Retorno avg: **`-24.12`**, pasos avg: **`695.5`**, `lines=1`, entropía final: **`1.71`**, `kl=0.0000`.
+- **Test greedy (`5` eps):** `ret=-18.89`, `steps=443.0`, `lines=0`.
+- **Auditoría `final.pt` (seeds `100–104`):** `ret=-16.43`, `steps=459.4`, `locks=10.8`, `holes=30.0`, `bump=40.4`, `max_row=4.4`. Acciones: **`B 69%, A 30%, left 1%`** *(volvió al pilar vertical central: `Δholes=-0.5` volvió a dominar)*.
+
+### Conclusiones de Exp. 8–10
+
+1. **Salto de velocidad enorme con PPO vectorizado:** **`523–529 steps/s`** en `mps` (`4.1m` por `123k` pasos) frente a `112 steps/s` en DQN vectorizado y `26–45 steps/s` en `IMPALA` DQN. **Ahora sí es viable entrenar `1M` pasos en `~30 min`.**
+2. **`survival_v3` > `survival_v4`:** subir `Δholes` a `-0.5` y bajar `row_potential` a `2.0` (`v4`) **resucitó el *reward hack* del pilar central** (`B 69% + A 30%`, `10.8` locks). `v3` mantuvo el tablero abierto y sacó **`2` líneas en `4.15m`**.
+3. **Por qué la política de PPO seguía casi aleatoria (`ent=1.68–1.71`):** `ent_coef=0.02` + solo `120` updates con `lr` decayendo a `0` no alcanzó a bajar la entropía desde `log(6)=1.79`.
+4. **Siguiente experimento recomendado:** `PPOAgent` sobre **`survival_v3`** con **`ent_coef=0.005–0.01`**, **`total_timesteps=1_000_000`** (`~31 min` con `nature` en `mps`, o probar `arch=impala` en PPO aprovechando que ahora solo actualiza cada `1024` pasos).

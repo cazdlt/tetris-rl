@@ -1,4 +1,5 @@
 import argparse
+import time
 from datetime import UTC, datetime
 
 from rl.agents import DeepQAgent
@@ -24,6 +25,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-buffer-size", type=int, default=2_000)
     parser.add_argument("--target-update-freq", type=int, default=2_000)
     parser.add_argument("--train-every", type=int, default=4)
+    parser.add_argument("--num-envs", type=int, default=1)
     parser.add_argument("--eps-start", type=float, default=1.0)
     parser.add_argument("--eps-end", type=float, default=0.05)
     parser.add_argument("--eps-decay-frac", type=float, default=0.7)
@@ -56,6 +58,7 @@ def main():
         min_buffer_size=args.min_buffer_size,
         target_update_freq=args.target_update_freq,
         train_every=args.train_every,
+        num_envs=args.num_envs,
         device=args.device,
     )
 
@@ -65,6 +68,7 @@ def main():
         f"  Level      : {args.level}\n"
         f"  Reward     : {args.reward_mode}\n"
         f"  Frame skip : {args.frame_skip}\n"
+        f"  Num envs   : {args.num_envs}\n"
         f"  Episodes   : train={args.episodes}, test={args.test_episodes}, max_steps={args.max_steps}\n"
         f"  Exploration: linear {args.eps_start:.2f} -> {args.eps_end:.2f} over {args.eps_decay_frac:.0%}\n"
         f"  Agent      : DeepQAgent (arch={agent.arch}, device={agent.device}, double_dqn={agent.double_dqn})\n"
@@ -94,17 +98,42 @@ def main():
                 include_optimizer=False,
             )
 
-    results = experiment.train(
-        agent,
-        args.episodes,
-        args.max_steps,
-        render=False,
-        eps_start=args.eps_start,
-        eps_end=args.eps_end,
-        eps_decay_frac=args.eps_decay_frac,
-        on_episode_end=save_best,
-    )
+    t_train_start = time.perf_counter()
+    if args.num_envs > 1:
+        vec_env = Tetris.make_vector_env(
+            num_envs=args.num_envs,
+            level=args.level,
+            reward_mode=args.reward_mode,
+            frame_skip=args.frame_skip,
+            max_steps=args.max_steps,
+        )
+        try:
+            results = experiment.train_vectorized(
+                agent,
+                vec_env,
+                args.episodes,
+                eps_start=args.eps_start,
+                eps_end=args.eps_end,
+                eps_decay_frac=args.eps_decay_frac,
+                seed=args.seed,
+                on_episode_end=save_best,
+            )
+        finally:
+            vec_env.close()
+    else:
+        results = experiment.train(
+            agent,
+            args.episodes,
+            args.max_steps,
+            render=False,
+            eps_start=args.eps_start,
+            eps_end=args.eps_end,
+            eps_decay_frac=args.eps_decay_frac,
+            on_episode_end=save_best,
+        )
+    train_duration_s = time.perf_counter() - t_train_start
     print(results.summary())
+    print(f"Train duration: {train_duration_s:.1f}s ({train_duration_s / 60:.2f}m)")
     mean_loss = (
         sum(agent.loss_history) / len(agent.loss_history)
         if agent.loss_history
@@ -127,6 +156,7 @@ def main():
             "level": args.level,
             "reward_mode": args.reward_mode,
             "frame_skip": args.frame_skip,
+            "num_envs": args.num_envs,
             "seed": args.seed,
             "max_steps": args.max_steps,
             "eps_start": args.eps_start,
@@ -147,6 +177,7 @@ def main():
             "num_updates": agent.num_updates,
             "buffer_size": len(agent.replay_buffer),
             "mean_loss": mean_loss,
+            "train_duration_s": round(train_duration_s, 2),
             "best_checkpoint": BEST_CKPT,
             "final_checkpoint": FINAL_CKPT,
             "best_metric": best_metric,
@@ -162,7 +193,10 @@ def main():
     )
 
     print("testing")
+    t_test_start = time.perf_counter()
     result = experiment.test(agent, args.test_episodes, args.max_steps, render=False)
+    test_duration_s = time.perf_counter() - t_test_start
+    total_duration_s = train_duration_s + test_duration_s
     test_log = result.save_jsonl(
         f"runs/{EXPERIMENT_NAME}-{RUN_ID}-test.jsonl",
         phase="test",
@@ -174,9 +208,15 @@ def main():
             "seed": args.seed,
             "max_steps": args.max_steps,
             "device": str(agent.device),
+            "test_duration_s": round(test_duration_s, 2),
+            "total_duration_s": round(total_duration_s, 2),
         },
     )
     print(result.summary())
+    print(
+        f"Test duration: {test_duration_s:.1f}s | "
+        f"Total duration: {total_duration_s:.1f}s ({total_duration_s / 60:.2f}m)"
+    )
     print(f"Saved test log to {test_log}")
 
     env.close()

@@ -140,6 +140,105 @@ class Experiment:
 
         return ExperimentResults(self, results)
 
+    def train_vectorized(
+        self,
+        agent,
+        vec_env: gym.vector.VectorEnv,
+        total_episodes: int,
+        eps_start: float = 1.0,
+        eps_end: float = 0.05,
+        eps_decay_frac: float = 0.7,
+        seed: int | None = None,
+        on_episode_end: Callable[[int, "EpisodeResults"], None] | None = None,
+    ) -> "ExperimentResults":
+        """Train an agent across parallel environments using batched action selection."""
+        num_envs = vec_env.num_envs
+        obs, _ = vec_env.reset(seed=seed)
+        agent.reset_episode()
+
+        ep_returns = np.zeros(num_envs, dtype=np.float64)
+        ep_lengths = np.zeros(num_envs, dtype=np.int64)
+        ep_starts = np.full(num_envs, time.time(), dtype=np.float64)
+        needs_autoreset = np.zeros(num_envs, dtype=np.bool_)
+
+        results: list[EpisodeResults] = []
+        log_every = max(1, total_episodes // 10)
+        decay_episodes = max(1, int(total_episodes * eps_decay_frac))
+        total_lines = 0
+        wall_start = time.perf_counter()
+        total_env_steps = 0
+
+        while len(results) < total_episodes:
+            progress = min(1.0, len(results) / decay_episodes)
+            eps = eps_start + (eps_end - eps_start) * progress
+            actions = agent.pick_actions(obs, exploration_factor=eps)
+            active_mask = ~needs_autoreset
+            next_obs, rewards, terminateds, truncateds, infos = vec_env.step(actions)
+            total_env_steps += int(active_mask.sum())
+
+            agent.update_policy_batch(
+                obs,
+                actions,
+                rewards,
+                terminateds,
+                truncateds,
+                active_mask=active_mask,
+            )
+
+            now = time.time()
+            next_autoreset = np.zeros(num_envs, dtype=np.bool_)
+            for i in range(num_envs):
+                if needs_autoreset[i]:
+                    # Gymnasium NEXT_STEP autoreset just returned a fresh episode obs.
+                    ep_returns[i] = 0.0
+                    ep_lengths[i] = 0
+                    ep_starts[i] = now
+                    agent.reset_env(i)
+                    continue
+
+                ep_returns[i] += float(rewards[i])
+                ep_lengths[i] += 1
+                if terminateds[i] or truncateds[i]:
+                    scores = infos.get("score")
+                    lines_arr = infos.get("number_of_lines")
+                    ep_score = int(scores[i]) if scores is not None else None
+                    ep_lines = int(lines_arr[i]) if lines_arr is not None else None
+                    result = EpisodeResults(
+                        last_reward=float(rewards[i]),
+                        total_reward=float(ep_returns[i]),
+                        length=int(ep_lengths[i]),
+                        elapsed_time=now - float(ep_starts[i]),
+                        score=ep_score,
+                        lines=ep_lines,
+                    )
+                    result.solved = self.solve_condition(result)
+                    ep_idx = len(results)
+                    results.append(result)
+                    total_lines += ep_lines or 0
+                    next_autoreset[i] = True
+                    if on_episode_end is not None:
+                        on_episode_end(ep_idx, result)
+                    if ep_idx % log_every == 0 or len(results) == total_episodes:
+                        recent = results[-log_every:]
+                        avg_ret = sum(r.total_reward for r in recent) / len(recent)
+                        wall_dt = max(1e-6, time.perf_counter() - wall_start)
+                        print(
+                            f"[ep {len(results):>3}/{total_episodes}] "
+                            f"eps={eps:.2f} "
+                            f"ret={result.total_reward:>6.2f} (avg={avg_ret:>6.2f}) "
+                            f"steps={result.length:>4} "
+                            f"score={result.score} "
+                            f"lines={result.lines} (tot={total_lines}) "
+                            f"wall={wall_dt:.0f}s ({total_env_steps / wall_dt:.0f} steps/s)"
+                        )
+                    if len(results) >= total_episodes:
+                        break
+
+            needs_autoreset = next_autoreset
+            obs = next_obs
+
+        return ExperimentResults(self, results)
+
     def test(
         self, agent: Agent, total_episodes: int, max_steps: int, render=False
     ) -> "ExperimentResults":
