@@ -9,15 +9,12 @@
 ## Arquitectura y estado
 - `rl/experiment.py`: framework de experimentos adaptado al API de `gymnasium` (`reset() -> (obs, info)`, `step() -> (obs, reward, terminated, truncated, info)`).
 - `rl/agents/`: `QAgent` (solo espacios discretos), `RandomAgent`, `DeepQAgent` (stub).
-- `rl/environments/`: `FrozenLake`, `Taxi`, `Cartpole`, `Tetris` (`TetrisA-v4`).
-- `nes-py/` y `gym-tetris/`: repos git embebidos (sin `.gitmodules`) instalados en modo editable vía `[tool.uv.sources]`. Sus parches locales (`mcpu=apple-m1`, `level`/`seed`, `gymnasium`, casts a `int` para NumPy 2.x) viven **solo localmente**.
+- `rl/environments/`: solo `Tetris` (`TetrisA-v4`) y el protocolo `Environment` (entornos de juguete `FrozenLake`, `Taxi` y `Cartpole` eliminados).
+- `nes-py/` y `gym-tetris/`: **tratados como código propio (vendored)**, instalados en modo editable vía `[tool.uv.sources]`. Contienen parches locales (sin upstream activo para Gymnasium 1.x): `mcpu=apple-m1`, `level`, `gymnasium` (`render_modes`/`render_mode`, `close()` idempotente, RNG vía `self.np_random`, sin `seed()` ni `reward_range`), y casts a `int` para NumPy 2.x.
 
 ## Problemas conocidos
-- `rl/environments/tetris.py`: `TetrisGymEnv._get_reward()` retorna `420` fijo.
-- `rl/environments/cartpole.py`: `solve_condition` verifica `result.last_reward == 20`.
-- `main.py`: usa `ENVIRONMENT = "cartpole"` con `QAgent` (incompatible con espacio continuo).
-- `tetris.py` (raíz): desactualizado respecto a la firma de `Experiment`.
-- `nes-py` reutiliza el mismo buffer `self.screen` entre `reset()` y `step()`: al guardar observaciones en un replay buffer hay que hacer `.copy()`.
+- `rl/environments/tetris.py`: `TetrisGymEnv._get_reward()` retorna `420` fijo (pendiente de diseño).
+- `nes-py` reutiliza el mismo buffer `self.screen` entre `reset()` y `step()`; `TetrisGymEnv` mitiga esto con `copy_screen=True` por defecto.
 
 ## Git
 - Los commits locales usan firma SSH vía agente de 1Password.

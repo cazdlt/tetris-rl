@@ -7,7 +7,7 @@ from ..experiment import EpisodeResults
 
 class Environment(Protocol):
     @staticmethod
-    def make_env(**kwargs) -> gym.Env:
+    def make_env(*, render_mode: Optional[str] = None, **kwargs) -> gym.Env:
         ...
 
     @staticmethod
