@@ -4,7 +4,7 @@ Proyecto personal de experimentación con Reinforcement Learning aplicado a vide
 
 ## Estado actual
 
-Reactivado en diciembre de 2026: migrado a **`gymnasium 1.4.0`**, **`numpy 2.5.5`** y **`uv` (`pyproject.toml` + `uv.lock`)** sobre Python 3.12. Los tres entornos (`Tetris`, `FrozenLake`, `CartPole`) verificados en headless con `RandomAgent`.
+Reactivado en diciembre de 2026: migrado a **`gymnasium 1.4.0`**, **`nes-py 9.0.1`**, **`gym-tetris 4.0.0`**, **`numpy 2.5.5`** y **`uv` (`pyproject.toml` + `uv.lock`)** sobre Python 3.14 (wheels precompilados `arm64`, sin repos embebidos). `Tetris` verificado en vivo (`render_mode="human"`, nivel 18) con `RandomAgent`.
 
 ### Implementado
 - **Framework de experimentos** (`rl/experiment.py`): `Experiment`, `EpisodeResults` y `ExperimentResults` con control de semillas, exploración decreciente `(1 - episode / total_episodes) ** 0.5`, entrenamiento, evaluación y gráficas (actualizado al API de 2 tuplas en `reset()` y 5 tuplas en `step()`).
@@ -13,10 +13,8 @@ Reactivado en diciembre de 2026: migrado a **`gymnasium 1.4.0`**, **`numpy 2.5.5
   - `RandomAgent`: agente aleatorio base.
   - `DeepQAgent`: stub (elige acciones aleatorias y `update_policy` es `pass`).
 - **Entornos** (`rl/environments/`):
-  - `FrozenLake` y `Taxi`: discretos, compatibles con `QAgent`.
-  - `Cartpole`: agregado como paso intermedio para probar DQN antes de Tetris.
-  - `Tetris`: registra `TetrisA-v4` sobre `gym-tetris` + `nes-py`.
-- **Verificación MPS**: `notebooks/pytorch.ipynb` confirma que PyTorch detecta GPU M1 (`mps:0`) en Python 3.9.12 (histórico; pendiente reinstalar PyTorch en el `.venv` 3.12).
+  - `Tetris`: registra `TetrisA-v4` sobre `gym-tetris` + `nes-py` upstream.
+- **Verificación MPS**: `notebooks/pytorch.ipynb` confirma que PyTorch detecta GPU M1 (`mps:0`) en Python 3.9.12 (histórico; pendiente reinstalar PyTorch en el `.venv` 3.14).
 
 ## Entorno y dependencias (`uv`)
 
@@ -25,36 +23,18 @@ uv sync
 uv run python ...
 ```
 
-`pyproject.toml` fija `requires-python = ">=3.12,<3.13"` e instala:
-- `gymnasium>=1.0.0`, `numpy>=2.0.0`, `matplotlib>=3.9.0`, `seaborn>=0.13.0`
-- `nes-py` y `gym-tetris` como editables locales vía `[tool.uv.sources]`
+`pyproject.toml` fija `requires-python = ">=3.13,<3.15"` e instala desde PyPI:
+- `gym-tetris>=4.0.0`, `nes-py>=9.0.1`, `gymnasium>=1.0.0`, `numpy>=2.0.0`, `matplotlib>=3.9.0`, `seaborn>=0.13.0`
 
-## Repos embebidos y parches locales (`nes-py` y `gym-tetris`)
+## Lógica propia sobre `gym-tetris`
 
-> [!WARNING]
-> `nes-py` y `gym-tetris` **no son submódulos registrados** (no hay `.gitmodules`): son repos git embebidos cuyo `origin` sigue apuntando a `Kautenja/nes-py.git` y `Kautenja/gym-tetris.git`. El repo raíz solo guarda el puntero al hash de commit, **no su código**. Todos los parches viven únicamente de forma local en esta carpeta.
->
-> Opciones para hacerlos portables: **vendorearlos** (quitar sus `.git` internos y trackear el código en el repo raíz) o **forkearlos** en GitHub y agregar `.gitmodules`.
+Los repos embebidos `nes-py/` y `gym-tetris/` fueron eliminados tras confirmar que upstream ya es nativo para Gymnasium 1.x y NumPy 2.x.
 
-### Parches de 2022 (commiteados: `nes-py` `686ae5f`, `gym-tetris` `166e76d`)
-- **`nes-py`**:
-  - `setup.py`: cambia `-march=native` por `-mcpu=apple-m1` para compilar en Apple Silicon.
-  - `requirements.txt` y `setup.py`: quita el límite superior de `pyglet<=1.5.11` (queda `pyglet>=1.4.0`).
-  - `nes_py/nes_env.py` y `nes_py/wrappers/joypad_space.py`: agrega parámetro opcional `seed=None` a `reset()`.
-- **`gym-tetris`** (`gym_tetris/tetris_env.py`):
-  - Agrega parámetro `level` al `__init__` y escribe el nivel en RAM (`0x0047` y `0x0047 + 0x0020`).
-  - Guarda `self._seed` y agrega helpers `_game_mode`, `_set_level`, `_set_seed` y `_JOYPAD_BUTTON_MAP`.
-  - Reescribe `_skip_start_screen()` y ajusta `_did_reset()` para avanzar menús y aplicar el nivel/semilla.
-
-### Migración a `gymnasium` + NumPy 2.x (dic 2026)
-- **`nes-py`**:
-  - `nes_py/_rom.py`: castea `header[4]`, `header[5]` y `header[8]` a `int` para evitar `OverflowError` de `uint8` en NumPy 2.x.
-  - `nes_py/nes_env.py` y `nes_py/wrappers/joypad_space.py`: migrados a `reset(seed=None, options=None) -> (obs, info)` (usando `super().reset(seed=seed)`) y `step() -> (obs, reward, terminated, truncated, info)`.
-  - `setup.py`, `requirements.txt` y `nes_py/app/play_human.py`: `gym` → `gymnasium`.
-- **`gym-tetris`**:
-  - `gym_tetris/tetris_env.py`: en `_read_bcd` castea `self.ram[ram_idx]` a `int` para evitar `OverflowError` de `uint8` en NumPy 2.x.
-  - `gym_tetris/_registration.py` y `gym_tetris/_app/cli.py`: `gym` → `gymnasium`.
-- **Nota para DQN**: Gymnasium advierte que `nes-py` reutiliza el mismo buffer `self.screen` entre llamadas a `reset`/`step`; al guardar transiciones en un replay buffer habrá que hacer `.copy()`.
+La lógica custom de selección de nivel se movió a `TetrisGymEnv` en `rl/environments/tetris.py`:
+- Parámetro `level` y escritura en RAM (`0x0047` y `0x0047 + 0x0020`).
+- Helpers `_game_mode`, `_sample_seed`, `_set_level`, `_set_seed` y `_JOYPAD_BUTTON_MAP`.
+- Overrides de `_skip_start_screen()` y `_did_reset()` para avanzar menús y aplicar nivel/semilla.
+- `copy_screen=True` por defecto, ya que `nes-py` reutiliza el mismo buffer `self.screen` entre `reset()` y `step()`.
 
 ## Problemas conocidos
 
@@ -71,9 +51,8 @@ En el vault (`/Users/andreszamora/Documents/obsidian/`) había anotaciones de oc
 
 ## Próximos pasos sugeridos
 
-1. Hacer portables `nes-py` y `gym-tetris` (vendorearlos o crear forks + `.gitmodules`).
-2. Arreglar `return reward` en `TetrisGymEnv._get_reward()`, `Cartpole.solve_condition`, `main.py` y `tetris.py`.
-3. Decidir si implementar `DeepQAgent` en PyTorch sobre `gym-tetris` (agregando `torch` a `pyproject.toml`) o evaluar **PufferLib**.
+1. Arreglar `return reward` en `TetrisGymEnv._get_reward()` y actualizar `tetris.py`.
+2. Decidir si implementar `DeepQAgent` en PyTorch sobre `gym-tetris` (agregando `torch` a `pyproject.toml`) o evaluar **PufferLib**.
 
 ## Referencias
 
