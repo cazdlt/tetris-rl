@@ -806,3 +806,49 @@ Se implementó `n_step` (`TD(n)`) en `AfterstateAgent` (`flush_nstep()` en trunc
   1. **El reward `nes` sí funciona sin *shaping* manual:** con `Afterstate PPO`, el agente descubrió Tetrises solo (`0 → 2 → 12 → 36` en 15 eps) y redujo `holes` de `24.25` (Exp. 18) a `5.7` (Exp. 20), logrando *lineouts* de hasta **`161` líneas en NES real** (`189` en `Sim`).
   2. **Por qué `2-ply` perdió los Tetrises (`29 → 0` antes del fix):** `select_placement_2ply` evalúa las hojas con el **crítico `V(s'')`**, que todavía tiene error alto por la escala del `+60` (`vl=6.21`, `gn=23.80`) y prefiere *burns* seguros (`1L=608`, `holes=3.2`).
   3. **Siguientes palancas concretas:** (a) estabilizar la escala del crítico (`HL-Gauss` o `vf_loss_beta` mayor / normalización de retornos) para que `V(s'')` aprenda bien los Tetrises y `gn` no suba a `23.8`; (b) re-evaluar `2-ply` puntuando hojas con el **actor** (o mezcla actor+crítico) una vez calibrado `V`.
+
+## Cambios pre-Experimento 21 (`level=18`, gravedad dinámica, `frame_skip=1` y `HL-Gauss`)
+
+- **`rl/environments/placements.py`:**
+  - `nes_level_for_lines(start_level, lines)` implementado con transiciones NTSC exactas (`9→10@100`, `15→16@100`, `18→19@130`, `28→29@230`).
+  - `SimTetrisPlacementEnv` y `TetrisPlacementEnv` actualizan `_max_moves_per_drop` dinámicamente según el nivel real (`ram[0x0044]` en NES real) y lo devuelven en `info["max_moves_per_drop"]` / `info["current_level"]`.
+  - `TetrisPlacementEnv` pasó de `frame_skip=2` + `tap_release=True` a **`frame_skip=1`** con *press/release* explícito en `_step_nes()` (límites de bucle `120` y `600`). Verificado en NES real `level=18`: `13/14` colocaciones exactas (`14` fue muerte).
+- **`rl/agents/afterstate_ppo_agent.py`:**
+  - Agregado `--critic-mode hl_gauss` (`61` bins en `[-10.0, 300.0]`, proyección gaussiana exacta con `torch.special.erf` y pérdida cross-entropy; `smooth_l1` sigue como default compatible con checkpoints Exp. 19–20).
+  - Inicialización de `critic_out.bias` centrada en `0.0` (evita arrancar en el punto medio `145.0` de `[-10, 300]`; verificado `V` inicial `0.083 / 0.071`).
+  - Verificación `HL-Gauss`: `[-5, 0, 15, 60, 150, 290] → [-4.19, 0.05, 15.0, 60.0, 150.0, 289.95]`.
+- **`train_afterstate_ppo.py`:** `--max-pieces` subido a **`1000`**, expuestos `--critic-mode`, `--hl-num-bins`, `--hl-v-min`, `--hl-v-max`, y `eval_episodes` usando `info["max_moves_per_drop"]` dinámico en `2-ply`.
+- **Verificación:** `ruff format --check`, `ruff check` y `ty check` sin errores en los 3 archivos; compatibilidad retroactiva de carga con `Exp 20 final.pt` (`smooth_l1`) OK.
+
+## Experimento 21 — `AfterstatePPO` (`level=18`, `HL-Gauss`, `max_pieces=1000`, `81,920` pcs, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-AfterstatePPO-resnet-nes-sim-lvl18-20261221T023020Z-train.jsonl`
+**Checkpoints:** `runs/Tetris-AfterstatePPO-resnet-nes-sim-lvl18-20261221T023020Z-{best,final}.pt`
+**Config:** `--sim --level 18 --critic-mode hl_gauss --max-pieces 1000 --total-pieces 81920 --rollout-pieces 1024 --update-epochs 2 --minibatch-size 32 --lr 3e-4 --lr-end 3e-5 --lr-warmup-frac 0.05 --eval-every 10 --eval-episodes 15 --test-episodes 15 --two-ply-test --top-k 16 --device mps --seed 42` (`504,976` params, `80` updates, `reward_mode=nes`).
+**Duración:** `48.77m` train (`2926.0s`, `1,819` eps, `12,388` líneas en train estocástico, **`~28.4–30.6 pcs/s`**). *(La eval automática `2-ply` se canceló a los `25m24s` porque las partidas no morían antes de `1,000` piezas, y se re-corrió en `5` eps con log por episodio).*
+
+- **Curva de entrenamiento y evaluación periódica greedy (`15` eps en `Sim`, `level=18` dinámico):**
+
+| `upd` | `pcs` | Train `ret` | Train `len` | Train `lines` | `ent` | `kl` | `vl` | `gn` | `v` / `max_ret` | Eval `lines` (`max`) | `holes` (`1st@`) | `1L/2L/3L/4L` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `1` | `1,024` | `-4.72` | `20.2` | `0.04` | `2.94` | `0.0000` | `1.260` | `1.00` | `-0.45 / 0.6` | — | — | — |
+| `8` | `8,192` | `-4.60` | `23.9` | `0.08` | `2.86` | `0.0126` | `1.037` | `0.49` | `-3.41 / -0.1` | `6.80` (`11`) *(`upd 10`)* | `11.4` (`1.9`) | `98/2/0/0` |
+| `16` | `16,384` | `-4.21` | `27.1` | `0.26` | `2.59` | `0.0188` | `1.065` | `1.13` | `-3.17 / 1.7` | `14.13` (`33`) *(`upd 20`)* | `10.2` (`3.5`) | `194/9/0/0` |
+| `24` | `24,576` | `-0.67` | `34.7` | `1.96` | `1.99` | `0.0297` | `1.183` | `1.87` | `-1.51 / 6.2` | `20.73` (`35`) *(`upd 30`)* | `9.0` (`3.0`) | `270/16/3/0` |
+| `40` | `40,960` | `+12.55` | `51.3` | `7.48` | `1.31` | `0.0232` | `1.547` | `2.54` | `5.37 / 28.0` | `25.53` (`49`) | `7.5` (`6.4`) | `266/47/5/2` |
+| `48` | `49,152` | `+41.69` | `77.0` | `17.76` | `0.92` | `0.0198` | `2.161` | `3.18` | `14.67 / 86.7` | `43.07` (`67`) *(`upd 50`)* | `7.2` (`5.3`) | `384/106/14/2` |
+| `64` | `65,536` | `+64.35` | `94.8` | `25.60` | `0.77` | `0.0126` | `2.340` | `4.03` | `23.28 / 111.1` | `75.33` (`183`) *(`upd 60`)* | `6.3` (`6.0`) | `633/181/33/9` |
+| `72` | `73,728` | `+101.99` | `120.8` | `36.04` | `0.73` | `0.0067` | `2.588` | `4.11` | `29.95 / 103.5` | `71.40` (`128`) *(`upd 70`)* | `5.5` (`6.9`) | `545/189/36/10` |
+| **`80`** | **`81,920`** | **`+102.17`** | **`115.1`** | **`32.92`** | `0.79` | `0.0053` | **`2.240`** | **`4.82`** | **`30.21 / 103.0`** | **`83.67` (`169`)** | `5.9` (`6.7`) | **`620/194/49/25`** |
+
+- **Evaluación greedy en NES real (`level=18`, `frame_skip=1`, gravedad dinámica, `final.pt` == `best.pt`):**
+  - **1-ply (`15` eps):** **`ret=+269.37`**, **`pcs=230.5`**, **`lines=78.07` (`max=147`, supera `level 19`)**, **`holes=5.0` (`1st@8.2`)**, **`1L=588, 2L=194, 3L=33, 4L=24`**.
+  - **2-ply (`k=16`, `5` eps, `seed=1042..1046`, `max_pieces=1000`, `9m26s`):**
+    - **`5/5` partidas truncadas en `1,000` piezas (`0` game overs)**, llegando todas a **`level 45`**.
+    - Promedio: **`lines=398.0` (`397–399`, `0.398 lines/piece`, `99.5%` del máximo teórico `0.400`)**, **`score=503,867` (`497,819–516,713`)**, **`ret=+887.80`**.
+    - Clears totales (`5,000` pcs): `1L=1,413, 2L=265, 3L=16, 4L=0` (`~8.9 pcs/s`).
+- **Lecturas clave:**
+  1. **`HL-Gauss` estabilizó por completo el entrenamiento:** `gn` se mantuvo en **`0.49–4.82`** (vs `23.80` en Exp. 20) y `vl` acotado en `1.04–2.59` aun con `max_ret = 111.1`, duplicando el retorno de entrenamiento frente a Exp. 20 con `1/3` menos piezas y al doble de gravedad (`level=18`).
+  2. **`2-ply` se volvió una máquina de *lineout* perfecta (`5/5` a `level 45` / `500k+` pts):** sobrevive la *killscreen* `level 29+` sin morir, pero sigue eligiendo puro *burn* (`4L=0`) mientras **`1-ply` (actor)** mete **`24` Tetrises en 15 eps** a velocidad `18`.
+  3. **Próximo paso si queremos *score* / Tetrises en `2-ply`:** probar mezcla de `actor + critic` en las hojas de `2-ply` (o seguir entrenando `Exp 21` con `--resume` y/o mayor `line_weight` para Tetrises en `level 18–29`).

@@ -1,10 +1,12 @@
 """On-policy Afterstate PPO agent (KataGo-style ResNet) for placement-level Tetris RL."""
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.distributions import Categorical
 
@@ -22,6 +24,21 @@ from .afterstate_agent import _one_hot_pieces, _ResBlock
 from .vision import select_device, validate_checkpoint_config
 
 
+def hl_gauss_targets(
+    targets: torch.Tensor,
+    edges: torch.Tensor,
+    sigma: float,
+) -> torch.Tensor:
+    """Project continuous targets onto categorical bin probabilities (Farebrother et al., 2024)."""
+    low = edges[0]
+    high = edges[-1]
+    clipped = targets.clamp(low, high).unsqueeze(-1)
+    cdf = torch.special.erf((edges.unsqueeze(0) - clipped) / (math.sqrt(2.0) * sigma))
+    probs = 0.5 * (cdf[:, 1:] - cdf[:, :-1])
+    probs = probs.clamp_min(0.0)
+    return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+
 class AfterstateActorCritic(nn.Module):
     """KataGo-style ResNet backbone with separate scalar actor and critic afterstate heads."""
 
@@ -30,11 +47,23 @@ class AfterstateActorCritic(nn.Module):
         include_next_piece: bool = True,
         channels: int = 64,
         num_blocks: int = 4,
+        critic_mode: str = "smooth_l1",
+        hl_num_bins: int = 61,
+        hl_v_min: float = -10.0,
+        hl_v_max: float = 300.0,
     ):
         super().__init__()
+        if critic_mode not in ("smooth_l1", "hl_gauss"):
+            raise ValueError(
+                f"Unknown critic_mode {critic_mode!r}. Valid: smooth_l1, hl_gauss"
+            )
         self.include_next_piece = include_next_piece
         self.channels = channels
         self.num_blocks = num_blocks
+        self.critic_mode = critic_mode
+        self.hl_num_bins = hl_num_bins
+        self.hl_v_min = hl_v_min
+        self.hl_v_max = hl_v_max
         self.stem = nn.Sequential(
             nn.Conv2d(1, channels, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(8, channels),
@@ -55,12 +84,15 @@ class AfterstateActorCritic(nn.Module):
             + 2 * BOARD_ROWS * BOARD_COLS
             + (NUM_PIECE_TYPES if include_next_piece else 0)
         )
+        critic_dim = hl_num_bins if critic_mode == "hl_gauss" else 1
         actor_out = nn.Linear(128, 1)
-        critic_out = nn.Linear(128, 1)
+        critic_out = nn.Linear(128, critic_dim)
         # Small final init keeps initial policy close to uniform over legal placements.
         nn.init.orthogonal_(actor_out.weight, gain=0.01)
         nn.init.zeros_(actor_out.bias)
-        nn.init.orthogonal_(critic_out.weight, gain=1.0)
+        nn.init.orthogonal_(
+            critic_out.weight, gain=0.01 if critic_mode == "hl_gauss" else 1.0
+        )
         nn.init.zeros_(critic_out.bias)
         self.actor_head = nn.Sequential(
             nn.Linear(fc_in, 128),
@@ -74,6 +106,21 @@ class AfterstateActorCritic(nn.Module):
             nn.ReLU(),
             critic_out,
         )
+        if critic_mode == "hl_gauss":
+            edges = torch.linspace(hl_v_min, hl_v_max, hl_num_bins + 1)
+            centers = 0.5 * (edges[:-1] + edges[1:])
+            bin_width = (hl_v_max - hl_v_min) / hl_num_bins
+            self.register_buffer("hl_edges", edges)
+            self.register_buffer("hl_centers", centers)
+            self.hl_sigma = 0.75 * bin_width
+            # Center initial distribution near 0.0 instead of the midpoint of [v_min, v_max].
+            with torch.no_grad():
+                init_p = hl_gauss_targets(
+                    torch.tensor([0.0]), edges, max(self.hl_sigma, 1e-3)
+                )[0]
+                critic_out.bias.copy_(torch.log(init_p.clamp_min(1e-6)))
+        else:
+            self.hl_sigma = 0.0
 
     def encode_boards(self, boards: torch.Tensor) -> torch.Tensor:
         """Extract board features independent of `next_pieces`."""
@@ -100,20 +147,41 @@ class AfterstateActorCritic(nn.Module):
         """Return scalar placement logits from encoded board features."""
         return self.actor_head(self._concat_next(features, next_pieces)).squeeze(-1)
 
+    def _critic_scalar(self, raw: torch.Tensor) -> torch.Tensor:
+        if self.critic_mode == "hl_gauss":
+            probs = torch.softmax(raw, dim=-1)
+            centers = self.get_buffer("hl_centers")
+            return (probs * centers).sum(dim=-1)
+        return raw.squeeze(-1)
+
     def critic_from_features(
         self, features: torch.Tensor, next_pieces: torch.Tensor | None = None
     ) -> torch.Tensor:
         """Return scalar afterstate value estimates from encoded board features."""
-        return self.critic_head(self._concat_next(features, next_pieces)).squeeze(-1)
+        raw = self.critic_head(self._concat_next(features, next_pieces))
+        return self._critic_scalar(raw)
 
     def score_both_from_features(
         self, features: torch.Tensor, next_pieces: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return `(logits, values)` in a single pass over shared head inputs."""
         inp = self._concat_next(features, next_pieces)
+        raw_v = self.critic_head(inp)
         return (
             self.actor_head(inp).squeeze(-1),
-            self.critic_head(inp).squeeze(-1),
+            self._critic_scalar(raw_v),
+        )
+
+    def score_both_raw_from_features(
+        self, features: torch.Tensor, next_pieces: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return `(actor_logits, scalar_values, raw_critic_outputs)` in one pass."""
+        inp = self._concat_next(features, next_pieces)
+        raw_v = self.critic_head(inp)
+        return (
+            self.actor_head(inp).squeeze(-1),
+            self._critic_scalar(raw_v),
+            raw_v,
         )
 
 
@@ -193,6 +261,10 @@ class AfterstatePPOAgent:
         update_epochs: int = 4,
         minibatch_size: int = 16,
         vf_loss_beta: float = 10.0,
+        critic_mode: str = "smooth_l1",
+        hl_num_bins: int = 61,
+        hl_v_min: float = -10.0,
+        hl_v_max: float = 300.0,
         include_next_piece: bool = True,
         line_weight: float = 2.0,
         reward_mode: str = "nes",
@@ -201,6 +273,10 @@ class AfterstatePPOAgent:
     ):
         self.channels = channels
         self.num_blocks = num_blocks
+        self.critic_mode = critic_mode
+        self.hl_num_bins = hl_num_bins
+        self.hl_v_min = hl_v_min
+        self.hl_v_max = hl_v_max
         self.gamma = gamma
         self.gae_lambda = gae_lambda
         self.clip_coef = clip_coef
@@ -219,6 +295,10 @@ class AfterstatePPOAgent:
             include_next_piece=include_next_piece,
             channels=channels,
             num_blocks=num_blocks,
+            critic_mode=critic_mode,
+            hl_num_bins=hl_num_bins,
+            hl_v_min=hl_v_min,
+            hl_v_max=hl_v_max,
         ).to(self.device)
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=learning_rate)
         self.vf_loss_fn = nn.SmoothL1Loss(beta=vf_loss_beta)
@@ -450,28 +530,34 @@ class AfterstatePPOAgent:
                     else None
                 )
                 feats = self.net.encode_boards(b_t)
-                logits_flat, vals_flat = self.net.score_both_from_features(feats, n_t)
+                logits_flat, vals_flat, raw_v_flat = (
+                    self.net.score_both_raw_from_features(feats, n_t)
+                )
 
                 # Compute per-step log_prob, entropy, and chosen-afterstate value.
                 new_log_probs_l = []
                 ent_l = []
                 chosen_vals_l = []
+                chosen_raw_v_l = []
                 offset = 0
                 for local_k, idx in enumerate(mb_idx):
                     cnt = counts[local_k]
                     l_i = logits_flat[offset : offset + cnt]
                     v_i = vals_flat[offset : offset + cnt]
+                    rv_i = raw_v_flat[offset : offset + cnt]
                     a_i = int(actions[int(idx)])
                     log_probs_i = torch.log_softmax(l_i, dim=0)
                     probs_i = torch.exp(log_probs_i)
                     new_log_probs_l.append(log_probs_i[a_i])
                     ent_l.append(-(probs_i * log_probs_i).sum())
                     chosen_vals_l.append(v_i[a_i])
+                    chosen_raw_v_l.append(rv_i[a_i])
                     offset += cnt
 
                 new_lp = torch.stack(new_log_probs_l)
                 ent = torch.stack(ent_l)
                 chosen_v = torch.stack(chosen_vals_l)
+                chosen_raw_v = torch.stack(chosen_raw_v_l)
 
                 old_lp = torch.from_numpy(old_log_probs[mb_idx]).to(self.device)
                 adv_t = torch.from_numpy(advantages[mb_idx]).to(self.device)
@@ -490,7 +576,15 @@ class AfterstatePPOAgent:
                 # Only supervise critic on non-terminal afterstates (terminal step ended episode).
                 if float(non_term.sum().item()) > 0.0:
                     mask = non_term > 0.5
-                    v_loss = self.vf_loss_fn(chosen_v[mask], ret_t[mask])
+                    if self.critic_mode == "hl_gauss":
+                        edges = self.net.get_buffer("hl_edges")
+                        tgt_probs = hl_gauss_targets(
+                            ret_t[mask], edges, self.net.hl_sigma
+                        )
+                        log_q = F.log_softmax(chosen_raw_v[mask], dim=-1)
+                        v_loss = -(tgt_probs * log_q).sum(dim=-1).mean()
+                    else:
+                        v_loss = self.vf_loss_fn(chosen_v[mask], ret_t[mask])
                 else:
                     v_loss = torch.zeros((), device=self.device)
 
@@ -541,15 +635,21 @@ class AfterstatePPOAgent:
     ) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
+        cfg = {
+            "algo": "afterstate_ppo",
+            "channels": self.channels,
+            "num_blocks": self.num_blocks,
+            "include_next_piece": self.include_next_piece,
+            "critic_mode": self.critic_mode,
+        }
+        if self.critic_mode == "hl_gauss":
+            cfg["hl_num_bins"] = self.hl_num_bins
+            cfg["hl_v_min"] = self.hl_v_min
+            cfg["hl_v_max"] = self.hl_v_max
         payload = {
             "net": self.net.state_dict(),
             "num_updates": self.num_updates,
-            "config": {
-                "algo": "afterstate_ppo",
-                "channels": self.channels,
-                "num_blocks": self.num_blocks,
-                "include_next_piece": self.include_next_piece,
-            },
+            "config": cfg,
             "metadata": metadata or {},
         }
         if include_optimizer:
@@ -559,17 +659,25 @@ class AfterstatePPOAgent:
 
     def load(self, path: str | Path, load_optimizer: bool = True) -> dict:
         payload = torch.load(Path(path), map_location=self.device, weights_only=False)
-        validate_checkpoint_config(
-            payload,
-            {
-                "algo": "afterstate_ppo",
-                "channels": self.channels,
-                "num_blocks": self.num_blocks,
-                "include_next_piece": self.include_next_piece,
-            },
-        )
+        saved_cfg = payload.get("config", {})
+        # Backward compatibility for Exp. 19-20 checkpoints written before critic_mode existed.
+        if "critic_mode" not in saved_cfg:
+            payload = {**payload, "config": {**saved_cfg, "critic_mode": "smooth_l1"}}
+        expected: dict[str, object] = {
+            "algo": "afterstate_ppo",
+            "channels": self.channels,
+            "num_blocks": self.num_blocks,
+            "include_next_piece": self.include_next_piece,
+            "critic_mode": self.critic_mode,
+        }
+        if self.critic_mode == "hl_gauss":
+            expected["hl_num_bins"] = self.hl_num_bins
+            expected["hl_v_min"] = self.hl_v_min
+            expected["hl_v_max"] = self.hl_v_max
+        validate_checkpoint_config(payload, expected)
         self.net.load_state_dict(payload["net"])
         if load_optimizer and "optimizer" in payload:
             self.optimizer.load_state_dict(payload["optimizer"])
-        self.num_updates = int(payload.get("num_updates", 0))
+        num_upd = payload.get("num_updates", 0)
+        self.num_updates = int(num_upd) if isinstance(num_upd, (int, float)) else 0
         return payload.get("metadata", {})

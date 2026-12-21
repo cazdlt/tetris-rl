@@ -28,7 +28,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--level", type=int, default=9)
     parser.add_argument("--total-pieces", type=int, default=60_000)
     parser.add_argument("--rollout-pieces", type=int, default=1_024)
-    parser.add_argument("--max-pieces", type=int, default=500)
+    parser.add_argument("--max-pieces", type=int, default=1_000)
     parser.add_argument("--eval-every", type=int, default=10)
     parser.add_argument("--eval-episodes", type=int, default=15)
     parser.add_argument("--test-episodes", type=int, default=15)
@@ -57,6 +57,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ent-coef", type=float, default=0.01)
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--vf-loss-beta", type=float, default=10.0)
+    parser.add_argument(
+        "--critic-mode",
+        type=str,
+        default="smooth_l1",
+        choices=["smooth_l1", "hl_gauss"],
+    )
+    parser.add_argument("--hl-num-bins", type=int, default=61)
+    parser.add_argument("--hl-v-min", type=float, default=-10.0)
+    parser.add_argument("--hl-v-max", type=float, default=300.0)
     parser.add_argument("--update-epochs", type=int, default=4)
     parser.add_argument("--minibatch-size", type=int, default=16)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
@@ -136,12 +145,13 @@ def eval_episodes(
         last_info: dict = {}
         ep_holes: list[int] = []
         fh: int | None = None
+        cur_max_moves = max_moves_per_drop
         while placements:
             if two_ply:
                 chosen_p = agent.select_placement_2ply(
                     placements,
                     next_type,
-                    max_moves_per_drop=max_moves_per_drop,
+                    max_moves_per_drop=cur_max_moves,
                     top_k=top_k,
                     game_over_penalty=env.game_over_penalty,
                 )
@@ -152,6 +162,7 @@ def eval_episodes(
             if chosen_p.lines_cleared > 0:
                 clear_counts[chosen_p.lines_cleared] += 1
             board, next_type, placements, reward, term, trunc, info = env.step(chosen_p)
+            cur_max_moves = int(info.get("max_moves_per_drop", cur_max_moves))
             total_reward += reward
             last_reward = reward
             pieces += 1
@@ -238,6 +249,10 @@ def main() -> None:
         ent_coef=args.ent_coef,
         vf_coef=args.vf_coef,
         vf_loss_beta=args.vf_loss_beta,
+        critic_mode=args.critic_mode,
+        hl_num_bins=args.hl_num_bins,
+        hl_v_min=args.hl_v_min,
+        hl_v_max=args.hl_v_max,
         update_epochs=args.update_epochs,
         minibatch_size=args.minibatch_size,
         max_grad_norm=args.max_grad_norm,
@@ -265,7 +280,7 @@ def main() -> None:
         f"  Level      : {args.level}\n"
         f"  Reward     : mode={args.reward_mode}, line_weight={args.line_weight}, survival={args.survival_bonus}, game_over=-{args.game_over_penalty}\n"
         f"  Budget     : {args.total_pieces:,} pcs ({total_updates} updates x {args.rollout_pieces} pcs)\n"
-        f"  Agent      : AfterstatePPOAgent (c={args.channels}, b={args.num_blocks}, params={n_params:,}, device={agent.device})\n"
+        f"  Agent      : AfterstatePPOAgent (c={args.channels}, b={args.num_blocks}, critic={args.critic_mode}, params={n_params:,}, device={agent.device})\n"
         f"  PPO        : lr={args.lr}->{args.lr_end} (warmup={args.lr_warmup_frac:.0%}), ent={args.ent_coef}, clip={args.clip_coef}, epochs={args.update_epochs}, mb={args.minibatch_size}\n"
         f"{resume_line}"
         f"  Seed       : {args.seed}\n"
@@ -441,6 +456,8 @@ def main() -> None:
                 "game_over_penalty": args.game_over_penalty,
                 "lr": args.lr,
                 "lr_end": args.lr_end,
+                "critic_mode": args.critic_mode,
+                "max_pieces": args.max_pieces,
                 "gamma": args.gamma,
                 "gae_lambda": args.gae_lambda,
                 "ent_coef": args.ent_coef,
@@ -505,6 +522,10 @@ def main() -> None:
                     channels=args.channels,
                     num_blocks=args.num_blocks,
                     include_next_piece=not args.no_next_piece,
+                    critic_mode=args.critic_mode,
+                    hl_num_bins=args.hl_num_bins,
+                    hl_v_min=args.hl_v_min,
+                    hl_v_max=args.hl_v_max,
                     line_weight=args.line_weight,
                     reward_mode=args.reward_mode,
                     survival_bonus=args.survival_bonus,

@@ -187,6 +187,14 @@ def gravity_frames_for_level(level: int) -> int:
     return _NES_GRAVITY_FRAMES[idx]
 
 
+def nes_level_for_lines(start_level: int, lines: int) -> int:
+    """Return current NES NTSC Tetris level given `start_level` and cleared `lines`."""
+    first_transition = min(start_level * 10 + 10, max(100, start_level * 10 - 50))
+    if lines < first_transition:
+        return start_level
+    return start_level + 1 + (lines - first_transition) // 10
+
+
 def is_valid_pose(board: np.ndarray, x: int, y: int, ori: int) -> bool:
     """Check whether piece orientation `ori` at `(x, y)` fits within bounds and empty cells."""
     for dr, dc in PIECE_OFFSETS[ori]:
@@ -357,17 +365,25 @@ class TetrisPlacementEnv:
         self.env = Tetris.make_env(
             level=level,
             reward_mode="lines",
-            frame_skip=2,
-            tap_release=True,
+            frame_skip=1,
+            tap_release=False,
             copy_screen=False,
             render_mode=render_mode,
         )
         self._base = self.env.unwrapped
         self._render = render_mode == "human"
+        self._current_level = level
         self._max_moves_per_drop = max(1, gravity_frames_for_level(level) // 2)
+        self._last_action = _ACT_NOOP
         self._pieces_placed = 0
         self._total_lines = 0
         self._total_score = 0
+
+    def _sync_level(self) -> int:
+        cur_level = max(self.level, int(self._base.ram[0x0044]))
+        self._current_level = cur_level
+        self._max_moves_per_drop = max(1, gravity_frames_for_level(cur_level) // 2)
+        return cur_level
 
     def _binary_board(self) -> np.ndarray:
         return (self._base._board != _EMPTY_TILE).astype(np.uint8)
@@ -391,10 +407,19 @@ class TetrisPlacementEnv:
     def _step_nes(self, action: int) -> tuple[bool, dict]:
         if self._render:
             self.env.render()
-        _, _, terminated, _, info = self.env.step(action)
+        # Explicit release frame when repeating an edge-triggered/DAS tap button at 60 Hz.
+        if (
+            action in (_ACT_A, _ACT_B, _ACT_LEFT, _ACT_RIGHT)
+            and action == self._last_action
+        ):
+            send_action = _ACT_NOOP
+        else:
+            send_action = action
+        self._last_action = send_action
+        _, _, terminated, _, info = self.env.step(send_action)
         return bool(terminated), info
 
-    def _wait_for_active_piece(self, max_steps: int = 60) -> tuple[bool, dict]:
+    def _wait_for_active_piece(self, max_steps: int = 120) -> tuple[bool, dict]:
         """Advance NOOP frames until a new piece has spawned and is active, or game over."""
         info: dict = {}
         for _ in range(max_steps):
@@ -412,6 +437,8 @@ class TetrisPlacementEnv:
         self._pieces_placed = 0
         self._total_lines = 0
         self._total_score = 0
+        self._last_action = _ACT_NOOP
+        self._sync_level()
         self._wait_for_active_piece()
         return self.get_state()
 
@@ -450,7 +477,7 @@ class TetrisPlacementEnv:
         info: dict = {}
 
         # Closed-loop waypoint follower while current piece is active (play_state == 1).
-        for _ in range(300):
+        for _ in range(600):
             x, y, ori, play_state = self._piece_state()
             if play_state != 1:
                 break
@@ -492,6 +519,7 @@ class TetrisPlacementEnv:
         self._pieces_placed += 1
         self._total_lines = new_lines
         self._total_score = int(self._base._score)
+        cur_level = self._sync_level()
 
         truncated = (not terminated) and (self._pieces_placed >= self.max_pieces)
 
@@ -517,6 +545,8 @@ class TetrisPlacementEnv:
             "d_lines": d_lines,
             "score": self._total_score,
             "pieces": self._pieces_placed,
+            "current_level": cur_level,
+            "max_moves_per_drop": self._max_moves_per_drop,
             "actual_board": board,
             **info,
         }
@@ -567,6 +597,7 @@ class SimTetrisPlacementEnv:
         self.survival_bonus = survival_bonus
         self.game_over_penalty = game_over_penalty
         self.max_pieces = max_pieces
+        self._current_level = level
         self._max_moves_per_drop = max(1, gravity_frames_for_level(level) // 2)
         self._rng = np.random.default_rng()
         self._board = np.zeros((BOARD_ROWS, BOARD_COLS), dtype=np.uint8)
@@ -590,6 +621,8 @@ class SimTetrisPlacementEnv:
         self._pieces_placed = 0
         self._total_lines = 0
         self._total_score = 0
+        self._current_level = self.level
+        self._max_moves_per_drop = max(1, gravity_frames_for_level(self.level) // 2)
         self._cur_type = self._sample_piece_type(None)
         self._next_type = self._sample_piece_type(self._cur_type)
         return self.get_state()
@@ -612,7 +645,13 @@ class SimTetrisPlacementEnv:
         self._board = placement.board
         self._pieces_placed += 1
         self._total_lines += d_lines
-        self._total_score += _NES_LINE_SCORES[min(d_lines, 4)] * (self.level + 1)
+        self._total_score += _NES_LINE_SCORES[min(d_lines, 4)] * (
+            self._current_level + 1
+        )
+        self._current_level = nes_level_for_lines(self.level, self._total_lines)
+        self._max_moves_per_drop = max(
+            1, gravity_frames_for_level(self._current_level) // 2
+        )
 
         self._cur_type = self._next_type
         self._next_type = self._sample_piece_type(self._cur_type)
@@ -639,6 +678,8 @@ class SimTetrisPlacementEnv:
             "d_lines": d_lines,
             "score": self._total_score,
             "pieces": self._pieces_placed,
+            "current_level": self._current_level,
+            "max_moves_per_drop": self._max_moves_per_drop,
             "actual_board": self._board,
         }
         return (
