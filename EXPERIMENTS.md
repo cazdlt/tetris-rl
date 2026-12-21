@@ -735,3 +735,74 @@ Se implementó `n_step` (`TD(n)`) en `AfterstateAgent` (`flush_nstep()` en trunc
 - **SZ-Tetris (Szita y Szepesvári, ICML 2010):** benchmark reducido (solo piezas `S`/`Z`) para ablaciones rápidas de estabilidad.
 - **Juegos puzzle similares (*2048*, *Dr. Mario*, *Puyo Puyo*):** Expectimax + *afterstates*, *N-tuple/TCL* (Jaśkowski, `arXiv:1604.07257`) y **espejo horizontal** (`fliplr` + `L↔J`, `S↔Z`) como *data augmentation* `2×` gratis para $V(s', \text{next})$.
 - **Estabilidad de *value networks*:** *Stop Regressing / HL-Gauss* (Farebrother et al., ICML 2024: cross-entropy sobre bins gaussianos en vez de regresión MSE/Huber), `LayerNorm` en *heads*, *Clipped Double-V*, *weight decay* y *resets* contra pérdida de plasticidad.
+
+## Experimento 19 — `AfterstatePPO` (`KataGo ResNet c=64`, mismo reward `nes`, `40,960` pcs, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-AfterstatePPO-resnet-nes-sim-lvl9-20261220T233838Z-train.jsonl`
+**Checkpoints:** `runs/Tetris-AfterstatePPO-resnet-nes-sim-lvl9-20261220T233838Z-{best,final}.pt`
+**Config:** `AfterstatePPOAgent` (`497,236` params, `LayerNorm(128)` e init ortogonal en cabezas `actor`/`critic`), `--sim`, `level=9`, mismo reward que Exp. 16 y Exp. 18 (`reward_mode=nes`, `line_weight=2.0`, `survival_bonus=0.01`, `game_over=-5.0`), `total_pieces=40,960` (`40` updates × `1,024` pcs), `update_epochs=2`, `minibatch_size=32`, `lr=3e-4 → 3e-5` (coseno), `ent_coef=0.01`, `clip_coef=0.2`, `gae_lambda=0.95`, `vf_loss_beta=10.0`, `seed=42`.
+**Duración:** **`25.40m`** (`1523.9s` train, `1,300` eps, `1,260` líneas en train estocástico, **`~27.0 pcs/s`** — más rápido que Exp. 18).
+
+- **Curva de entrenamiento y evaluación periódica greedy (`15` eps en `Sim`):**
+
+| `upd` | `pcs` | Train `ret` | Train `len` | Train `lines` | `ent` | `kl` | `vl` | `gn` | Eval `lines` (`max`) | `holes` (`1st@`) | `1L/2L/3L/4L` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `1` | `1,024` | `-4.74` | `21.7` | `0.02` | `3.09` | `0.0005` | `0.013` | `0.39` | — | — | — |
+| `8` | `8,192` | `-4.66` | `25.7` | `0.04` | `2.95` | `0.0154` | `0.006` | `0.76` | `6.60` (`11`) | `20.1` (`1.3`) | `89/5/0/0` |
+| `16` | `16,384` | `-4.14` | `29.9` | `0.28` | `2.67` | `0.0119` | `0.022` | `1.04` | `5.47` (`12`) | `14.4` (`1.4`) | `72/5/0/0` |
+| `24` | `24,576` | `-2.74` | `33.5` | `0.94` | `2.37` | `0.0080` | `0.074` | `1.40` | `10.00` (`17`) | `12.9` (`1.7`) | `132/9/0/0` |
+| `32` | `32,768` | `-0.59` | `38.9` | `1.98` | `1.89` | `0.0081` | `0.124` | `2.20` | `13.13` (**`40`**) | `12.1` (`1.8`) | `170/12/1/0` |
+| **`40`** | **`40,960`** | **`+3.47`** | **`45.1`** | **`3.90`** | **`1.61`** | `0.0065` | `0.328` | `3.00` | **`15.47`** (`26`) | **`11.7`** (`2.0`) | `204/14/0/0` |
+
+- **Evaluación greedy en NES real (`15` eps, `seed=1042..1056`, `final.pt` == `best.pt`):**
+  - **1-ply:** **`ret=+31.00`**, **`pcs=79.5`**, **`lines=16.07` (`max=33`)**, **`holes=10.8`** (`1st@2.3`), `1L=194, 2L=19, 3L=3, 4L=0` — **`3.0×`** el mejor 1-ply de Exp. 18 (`5.40`) y mejor que su 2-ply (`14.27`).
+  - **2-ply (`k=16`, `265.3s`):** **`ret=+117.09`**, **`pcs=168.9`**, **`lines=57.60` (`max=63`)**, **`holes=12.3`** (`1st@2.0`), `1L=738, 2L=60, 3L=2, 4L=0` — **`4.0×`** el mejor 2-ply previo (`14.27`).
+- **Corrección durante evaluación:** agregada guarda `0 <= ori < len(PIECE_OFFSETS)` en `TetrisPlacementEnv.get_state()` (`rl/environments/placements.py`) para evitar `IndexError` cuando RAM expone un `ori` fuera de rango en transición/game over.
+- **Lectura clave:** **salir de la tríada mortal (*off-policy* → *on-policy* `Afterstate PPO`) con el mismo reward `nes` cambió el régimen por completo**, rompiendo la meseta de `TD(0)` en la mitad de tiempo y sin haber convergido aún (`ent=1.61`, pendiente fuertemente positiva en `upd 40`). El siguiente paso directo es retomar con `--resume` otros `80k–120k` piezas.
+
+## Experimento 20 — `AfterstatePPO` resumido (`+81,920` → `122,880` pcs, mismo reward `nes`, `mps`)
+
+**Fecha:** 2026-12-20
+**Logs:** `runs/Tetris-AfterstatePPO-resnet-nes-sim-lvl9-20261221T002455Z-{train,test,test-2ply}.jsonl`
+**Checkpoints:** `runs/Tetris-AfterstatePPO-resnet-nes-sim-lvl9-20261221T002455Z-{best,final}.pt`
+**Config:** `--resume` desde `Exp 19 final.pt` (`prev_updates=40, prev_pieces=40,960`), `--sim`, `level=9`, mismo reward `nes` (`line_weight=2.0`, `survival_bonus=0.01`, `game_over=-5.0`), `+81,920` pcs (`80` updates × `1,024` pcs), `update_epochs=2`, `minibatch_size=32`, `lr=1e-4 → 1e-5` (warmup `5%` + coseno), `ent_coef=0.01`, `clip_coef=0.2`, `gae_lambda=0.95`, `vf_loss_beta=10.0`, `seed=100`.
+**Duración:** `50.86m` train (`3051.8s`, `1,375` eps, `14,569` líneas en train estocástico, **`~27.4 pcs/s`**; `1h04m12s` con evals en NES real).
+
+- **Curva de entrenamiento y evaluación periódica greedy (`15` eps en `Sim`, 1-ply):**
+
+| `upd` | `pcs` acum. | Train `ret` | Train `len` | Train `lines` | `ent` | `kl` | `vl` | `gn` | Eval `lines` (`max`) | `holes` (`1st@`) | `1L/2L/3L/4L` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `1` | `41,984` | `+2.70` | `44.1` | `3.48` | `1.57` | `0.0073` | `0.402` | `2.92` | — | — | — |
+| `10` | `51,200` | `+9.09` | `51.5` | `6.42` | `1.29` | `0.0151` | `0.734` | `3.41` | `22.07` (`45`) | `10.0` (`3.2`) | `220/42/9/0` |
+| `20` | `61,440` | `+21.85` | `61.3` | `10.92` | `1.28` | `0.0196` | `1.449` | `4.45` | `33.47` (`57`) | `8.9` (`3.3`) | `294/76/16/2` |
+| `30` | `71,680` | `+17.82` | `56.0` | `8.92` | `1.16` | `0.0210` | `2.175` | `6.45` | `49.47` (`83`) | `9.2` (`3.8`) | `368/118/30/12` |
+| `40` | `81,920` | `+16.91` | `53.2` | `8.08` | `1.37` | `0.0214` | `1.320` | `10.79` | `70.73` (`136`) | `6.4` (`7.2`) | **`365/177/66/36`** |
+| `50` | `92,160` | `+41.27` | `63.0` | `11.78` | `1.31` | `0.0141` | `4.906` | `14.21` | `59.73` (`152`) | `6.5` (`10.1`) | `353/125/63/26` |
+| `60` | `102,400` | `+39.89` | `64.6` | `12.76` | `1.14` | `0.0204` | `3.979` | `21.47` | `69.20` (`133`) | **`5.3` (`12.7`)** | `388/165/72/26` |
+| `70` | `112,640` | `+55.27` | `81.1` | `20.84` | `1.18` | `0.0073` | `3.794` | `15.07` | **`83.33` (`167`)** | `7.2` (`9.8`) | `487/209/83/24` |
+| **`80`** | **`122,880`** | **`+50.54`** | **`74.2`** | **`16.44`** | **`1.03`** | `0.0049` | `6.210` | `23.80` | `76.27` (`157`) | `6.0` (`11.1`) | `446/178/70/33` |
+
+- **Control `Sim` (`seed=1042..1056`, `final.pt`, 1-ply):** `avg=88.20`, `min=34`, **`max=189`** (`[71, 43, 189, 50, 71, 70, 34, 153, 77, 154, 85, 40, 90, 107, 89]`).
+- **Bug de evaluación encontrado y corregido en `TetrisPlacementEnv._wait_for_active_piece()` (`rl/environments/placements.py`):**
+  - Síntoma: las evaluaciones iniciales en NES real cortaban casi todas cerca de `56–67` líneas (`15/15` en `2-ply` entre `56–61` líneas), incluso con `ram[0x0058]=0` y filas `0..10` completamente vacías.
+  - Causa raíz (traza RAM): tras un *line clear* (`ps=4`), NES Tetris pone `play_state=1` (`0x0048`) y el nuevo `ori` (`0x0042`) **antes** de resetear `(x, y)` (`0x0060`, `0x0061`) a `(5, 0)` (p. ej. `w[15] x=8 y=10 ori=8 ps=1`). `_wait_for_active_piece()` retornaba antes de tiempo, el BFS detectaba colisión contra los bloques recién fijados, devolvía `[]` y `step()` marcaba falso *game over*.
+  - Fix: esperar `play_state == 1 and x == 5 and y <= 1 and 0 <= ori < len(PIECE_OFFSETS)`. Solo afectaba evaluación en NES real (Exp. 15–20 entrenaron `100%` en `SimTetrisPlacementEnv`).
+- **Evaluación greedy en NES real (`15` eps, `seed=1100..1114`):**
+  - *Antes del fix (truncado artificialmente):*
+    - `final.pt` 1-ply: `ret=+248.06`, `pcs=172.5`, `lines=57.40 (max=66)`, `holes=4.4`, `1L=340, 2L=135, 3L=45, 4L=29`.
+    - `final.pt` 2-ply (`k=16`): `ret=+127.97`, `pcs=156.7`, `lines=58.67 (max=61)`, `holes=3.2`, `1L=608, 2L=121, 3L=10, 4L=0`.
+    - `best.pt` 1-ply: `ret=+195.56`, `pcs=162.5`, `lines=51.53 (max=67)`, `holes=5.9`, `1L=302, 2L=131, 3L=47, 4L=17`.
+    - `best.pt` 2-ply (`k=16`): `ret=+129.83`, `pcs=156.1`, `lines=58.47 (max=63)`, `holes=3.8`, `1L=637, 2L=103, 3L=10, 4L=1`.
+  - *Después del fix:*
+    - **`final.pt` 1-ply (`177.1s`):** **`ret=+341.24`**, **`pcs=244.3`**, **`lines=82.67 (max=161)`**, **`holes=5.7` (`1st@4.4`)**, **`1L=476, 2L=211, 3L=66, 4L=36`** (**`2.4` Tetrises/ep en NES real**, alineado 1:1 con `Sim`).
+    - **Render en vivo (`seed=1106`, `40s`, 1-ply):** `lines=161` (**llega a nivel `16`**), `pcs=434`, `score=160,500`, `ret=+727.34`, `1L=54, 2L=31, 3L=7, 4L=6`.
+    - **`final.pt` 2-ply (`k=16`, `837.0s`):** **`ret=+458.13`**, **`pcs=500.0` (`15/15` truncados en `max_pieces=500`, `0` game overs)**, **`lines=196.07` (`max=199`, ~nivel `19`)**, **`holes=3.1` (`1st@1.8`)**, `1L=2001, 2L=397, 3L=46, 4L=2` (`0.392 lines/piece`, `98%` del máximo teórico `0.400`).
+    - **Render en vivo 2-ply (`seed=1100`, `1m23s`, `max_pieces=500`):** `lines=197`, `pcs=500`, `score=120,125`, `ret=+448.00`, `1L=144, 2L=22, 3L=3, 4L=0` *(menos agresivo que 1-ply, muy seguro y sí *downstackea*).*
+- **Observaciones visuales (render `seed=1106`):**
+  1. **Sesgo a construir sobre huecos / no *downstackear*:** con `reward_mode="nes"` (`+60` Tetris vs `+2` single), prefiere seguir apilando encima de burbujas en vez de limpiar el tablero hasta quedar atrapado.
+  2. **Gravedad real vs `FrameSkip` en nivel `16+`:** `TetrisPlacementEnv` fija `_max_moves_per_drop` en `level=9` (`3` moves/drop, `frame_skip=2` + `tap_release`). A partir de `100` líneas el NES real acelera hasta `level 16` (`3` frames/fila → `1` move/drop efectivo), por lo que en `16+` el BFS y `Sim` ya sobreestiman las jugadas alcanzables.
+- **Lecturas clave:**
+  1. **El reward `nes` sí funciona sin *shaping* manual:** con `Afterstate PPO`, el agente descubrió Tetrises solo (`0 → 2 → 12 → 36` en 15 eps) y redujo `holes` de `24.25` (Exp. 18) a `5.7` (Exp. 20), logrando *lineouts* de hasta **`161` líneas en NES real** (`189` en `Sim`).
+  2. **Por qué `2-ply` perdió los Tetrises (`29 → 0` antes del fix):** `select_placement_2ply` evalúa las hojas con el **crítico `V(s'')`**, que todavía tiene error alto por la escala del `+60` (`vl=6.21`, `gn=23.80`) y prefiere *burns* seguros (`1L=608`, `holes=3.2`).
+  3. **Siguientes palancas concretas:** (a) estabilizar la escala del crítico (`HL-Gauss` o `vf_loss_beta` mayor / normalización de retornos) para que `V(s'')` aprenda bien los Tetrises y `gn` no suba a `23.8`; (b) re-evaluar `2-ply` puntuando hojas con el **actor** (o mezcla actor+crítico) una vez calibrado `V`.

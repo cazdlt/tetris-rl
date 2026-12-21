@@ -395,10 +395,11 @@ class TetrisPlacementEnv:
         return bool(terminated), info
 
     def _wait_for_active_piece(self, max_steps: int = 60) -> tuple[bool, dict]:
-        """Advance NOOP frames until play_state == 1 (new piece controllable) or game over."""
+        """Advance NOOP frames until a new piece has spawned and is active, or game over."""
         info: dict = {}
         for _ in range(max_steps):
-            if int(self._base.ram[0x0048]) == 1:
+            x, y, ori, play_state = self._piece_state()
+            if play_state == 1 and x == 5 and y <= 1 and 0 <= ori < len(PIECE_OFFSETS):
                 return False, info
             terminated, info = self._step_nes(_ACT_NOOP)
             if terminated:
@@ -419,6 +420,8 @@ class TetrisPlacementEnv:
         board = self._binary_board()
         x, y, ori, _ = self._piece_state()
         next_type = self._next_piece_type()
+        if not (0 <= ori < len(PIECE_OFFSETS)):
+            return board, next_type, []
         placements = enumerate_placements(
             board,
             ori,
