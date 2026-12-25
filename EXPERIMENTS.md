@@ -1034,3 +1034,13 @@ Medido en `mps` con `top_k=16` (`~370` tableros hoja por pieza):
   1. **Superó a `Exp. 22` en `Sim` (`84,989` vs `62,168`, `+37%` score; `83.3` vs `58.3` líneas) y aprendió `KS lvl 29` real (`max=48` líneas en 1-ply a `0.5` mov/fila)**, con solo `70%` de las piezas en `lvl 18` y `30%` (`~24k` pcs) en `lvl 29`.
   2. **Por qué `tr` sigue bajo (`1.6–2.6%`):** en `82k` piezas mixtas, la entropía quedó alta (`ent=1.10` vs `0.65` en `Exp. 22`) y el agente nunca llegó a tocar el techo `max_lines=230` en train (`max=212` en eval), por lo que el presupuesto finito de líneas todavía no se activó para presionar contra *singles*.
   3. **Siguiente paso:** continuar desde `Exp. 23` (`--resume`, corrida larga `~2h` con `ent_coef` menor) para cruzar el techo de `230` líneas y medir si el presupuesto finito empuja `tr` y `pts/L` hacia arriba.
+
+## Infraestructura: ejecución remota en Google Colab (`run_colab.py`, post-Exp. 23)
+
+- **Motivación:** destrabar corridas largas y ablaciones sin saturar el Apple Silicon local (`mps`).
+- **Setup validado (`google-colab-cli==0.8.1`, `uv sync --frozen` en `~23s`):** `Python 3.13.18`, `NVIDIA L4` (`23 GB`), `12` vCPUs, `torch 2.16.0+cu132` (`cuda: True`). Costo medido en cuenta Google AI Pro (`600.00 CU`): **`2.73 CU/hr`** en `L4` (`~220 h` disponibles).
+- **Benchmark *smoke* (`Exp. 23`, `4,096` pcs, `4` updates, `eval=3` en `Sim`, `test=1` en NES real headless):**
+  - `train_duration_s = 48.68s` → **`84.1 pcs/s`** (incluyendo arranque de CUDA) frente a **`~28.0 pcs/s`** en `mps` local (**`~3.0×` más rápido**).
+  - Test NES real headless en Linux: `11.66s` (`score=3,327`, `4` líneas).
+  - Impacto proyectado: `Exp. 23` completo (`81,920` pcs) baja de **`49 min` → `~16 min`** (`~0.73 CU`); una corrida de `~2h` local baja a **`~40 min`** (`~1.8 CU`).
+- **Runner formalizado (`run_colab.py`):** sin tocar `rl/` ni los `train_*.py`; soporta `--gpu` (`T4`/`L4`/`G4`/`A100`/`H100`), `--batch` + `--continue-on-error`, subida única de `--resume`, descarga incremental de `runs/*.jsonl` y `runs/*.pt` por corrida, log persistido en `runs/colab-<session>-<timestamp>.log`, snapshot de hardware/entorno, tiempos por fase y apagado verificado con reintentos + manejo de `SIGINT`/`SIGTERM`.
