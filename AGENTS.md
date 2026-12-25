@@ -18,8 +18,15 @@ Instrucciones operativas y contexto técnico para agentes de código que trabaje
 - `rl/environments/placements.py`: constantes exactas de NES RAM (`PIECE_OFFSETS`/`ROTATE_A`/`ROTATE_B`), `enumerate_placements(..., gravity_frames=...)` con reloj de frames exacto a 30 Hz (`heapq`, *1-frame input latency* compensado con `frames_on_row`, verificado `879/879` = `100%` vs. NES real en `lvl 9/18/19/29`), `TetrisPlacementEnv` *closed-loop* y `SimTetrisPlacementEnv` 1:1 en NumPy.
 - `rl/agents/`: `QAgent`, `RandomAgent`, `DeepQAgent` (`nature`/`dueling`/`impala`), `PPOAgent` (`nature`/`impala`), `AfterstateAgent` (`KataGoAfterstateNet` / `cnn`, Polyak, 1-ply/2-ply) y `AfterstatePPOAgent` (`HL-Gauss` critic, `nes_score`, `level-features`, 2-ply opcional con prior estilo Gumbel).
 - `rl/experiment.py`: runner de experimentos, `EpisodeResults`, `ExperimentResults` y guardado en `runs/*.jsonl`.
-- CLIs: `main.py` (`DeepQAgent`), `train_ppo.py` (`PPOAgent`), `train_afterstate.py` (`AfterstateAgent`) y `train_afterstate_ppo.py` (`AfterstatePPOAgent`).
+- CLIs: `main.py` (`DeepQAgent`), `train_ppo.py` (`PPOAgent`), `train_afterstate.py` (`AfterstateAgent`), `train_afterstate_ppo.py` (`AfterstatePPOAgent`) y `run_colab.py` (wrapper remoto sobre `google-colab-cli`).
 - Bitácora completa: `EXPERIMENTS.md` (Exp. 1–23) y `NOTES.md`.
+
+## Ejecución remota en Colab (GPU L4)
+- `run_colab.py` levanta una sesión de Colab (`--gpu` en `T4`/`L4`/`G4`/`A100`/`H100`, `L4` por defecto a `2.73 CU/hr`), empaqueta solo el código (`rl/`, `*.py`, `pyproject.toml`, `uv.lock`), corre `uv sync --frozen` (Python `3.13.18` + `torch` CUDA), ejecuta uno o varios CLIs con `--device cuda` por defecto, hace *streaming* de stdout/stderr, descarga los nuevos `runs/*.jsonl` y `runs/*.pt` al terminar cada corrida y apaga la VM con reintentos + verificación en `finally` (también ante `SIGINT`/`SIGTERM`, salvo `--keep-session`).
+- Soporta `--resume <checkpoint_local>` automáticamente (lo sube una sola vez y reescribe el path remoto); `--resume` existe en `train_afterstate.py` y `train_afterstate_ppo.py`.
+- Soporta multi-runs/ablaciones en una sola VM con `--batch <archivo>` (una línea por comando, `#` comentarios) y `--continue-on-error`.
+- Referencia medida en `Exp. 23` smoke (`4,096` pcs, L4): `84.1 pcs/s` (`~3.0×` vs `~28.0 pcs/s` en `mps` local).
+- `colab exec` corta tras silencio > `--timeout` (30s por defecto); `run_colab.py` usa streaming + `--idle-timeout 600`.
 
 ## Gotchas y problemas conocidos
 - `nes-py` reutiliza el mismo buffer `self.screen` entre `reset()` y `step()`; mantener `copy_screen=True` por defecto.
