@@ -1018,12 +1018,16 @@ def main() -> None:
                 )
             agent.optimizer.param_groups[0]["lr"] = cur_lr
 
+            t_infer = 0.0
+            t_env = 0.0
+            t_upd_start = 0.0
             if vec_env is not None:
                 per_env_rollout: list[list[RolloutStep]] = [
                     [] for _ in range(args.num_envs)
                 ]
                 collected = 0
                 while collected < args.rollout_pieces:
+                    t0 = time.perf_counter()
                     act_indices, log_probs, vals_before, vals_after = (
                         agent.select_placements_batch(
                             env_boards,
@@ -1033,7 +1037,11 @@ def main() -> None:
                             current_levels=env_cur_levels,
                         )
                     )
+                    t1 = time.perf_counter()
                     step_results = vec_env.step_all(act_indices)
+                    t2 = time.perf_counter()
+                    t_infer += t1 - t0
+                    t_env += t2 - t1
                     done_resets: list[tuple[int, int, int, int | None]] = []
                     for i in range(args.num_envs):
                         (
@@ -1091,8 +1099,10 @@ def main() -> None:
                             )
 
                     if done_resets:
+                        t_r0 = time.perf_counter()
                         reset_outputs = vec_env.reset_many(done_resets)
                         now = time.perf_counter()
+                        t_env += now - t_r0
                         for (i, _seed, lvl_i, _max_l), (b_i, lc_i, nt_i) in zip(
                             done_resets, reset_outputs, strict=True
                         ):
@@ -1109,11 +1119,14 @@ def main() -> None:
                     0.0 if (not traj or traj[-1].done) else traj[-1].value_after
                     for traj in per_env_rollout
                 ]
+                t_upd_start = time.perf_counter()
                 stats = agent.update(per_env_rollout, last_value=last_values)
+                t_update = time.perf_counter() - t_upd_start
             else:
                 rollout: list[RolloutStep] = []
                 while len(rollout) < args.rollout_pieces:
                     cand_boards = np.stack([p.board for p in placements], axis=0)
+                    t0 = time.perf_counter()
                     chosen_p, act_idx, log_prob, val_before, val_after = (
                         agent.select_placement(
                             placements,
@@ -1123,10 +1136,14 @@ def main() -> None:
                             cand_boards=cand_boards,
                         )
                     )
+                    t1 = time.perf_counter()
                     step_level = cur_level
                     _, next_next_type, next_placements, reward, term, trunc, info = (
                         train_env.step(chosen_p)
                     )
+                    t2 = time.perf_counter()
+                    t_infer += t1 - t0
+                    t_env += t2 - t1
                     cur_level = int(info.get("current_level", cur_level))
                     done = term or trunc
                     rollout.append(
@@ -1176,8 +1193,14 @@ def main() -> None:
                     if (not rollout or rollout[-1].done)
                     else rollout[-1].value_after
                 )
+                t_upd_start = time.perf_counter()
                 stats = agent.update(rollout, last_value=last_val)
+                t_update = time.perf_counter() - t_upd_start
+            t_step_total = max(1e-6, t_infer + t_env + t_update)
             stats["lr"] = cur_lr
+            stats["infer_s"] = t_infer
+            stats["env_s"] = t_env
+            stats["update_s"] = t_update
             stats_history.append(stats)
 
             if (
@@ -1200,7 +1223,10 @@ def main() -> None:
                     f"lines={avg_lines:.2f} (tot={total_lines}) "
                     f"ent={stats['entropy']:.2f} kl={stats['kl']:.4f} "
                     f"vl={stats['v_loss']:.3f} v={stats['mean_v']:.2f}/{stats['max_ret']:.1f} "
-                    f"gn={stats['grad_norm']:.2f} ({run_pieces / wall:.1f} pcs/s)"
+                    f"gn={stats['grad_norm']:.2f} ({run_pieces / wall:.1f} pcs/s "
+                    f"t={100 * t_infer / t_step_total:.0f}%/"
+                    f"{100 * t_env / t_step_total:.0f}%/"
+                    f"{100 * t_update / t_step_total:.0f}%)"
                 )
 
             if args.eval_every > 0 and (
