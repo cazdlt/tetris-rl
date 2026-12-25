@@ -1,5 +1,6 @@
 """NES Tetris placement enumeration (BFS with tucks/spins) and closed-loop executor."""
 
+import heapq
 from collections import deque
 from dataclasses import dataclass
 from typing import Protocol
@@ -114,14 +115,21 @@ _LINE_REWARD_BASES: dict[str, tuple[float, ...]] = {
 
 
 def compute_line_reward(
-    d_lines: int, *, line_weight: float = 1.0, reward_mode: str = "quadratic"
+    d_lines: int,
+    *,
+    line_weight: float = 1.0,
+    reward_mode: str = "quadratic",
+    level: int = 0,
 ) -> float:
-    """Compute line-clear reward from `d_lines` (0..4) using quadratic or NES score ratios."""
+    """Compute line-clear reward from `d_lines` (0..4) using quadratic, NES ratio, or level-scaled NES score."""
+    clamped = max(0, min(d_lines, 4))
+    if reward_mode == "nes_score":
+        return line_weight * (_NES_LINE_SCORES[clamped] * (level + 1)) / 1000.0
     base = _LINE_REWARD_BASES.get(reward_mode)
     if base is None:
-        valid = ", ".join(sorted(_LINE_REWARD_BASES))
+        valid = ", ".join(sorted([*_LINE_REWARD_BASES, "nes_score"]))
         raise ValueError(f"Unknown reward_mode {reward_mode!r}. Valid: {valid}")
-    return line_weight * base[max(0, min(d_lines, 4))]
+    return line_weight * base[clamped]
 
 
 # SIMPLE_MOVEMENT action indices: ['NOOP', 'A', 'B', 'right', 'left', 'down']
@@ -261,68 +269,95 @@ def enumerate_placements(
     *,
     spawn_x: int = 5,
     spawn_y: int = 0,
+    gravity_frames: int | None = None,
     max_moves_per_drop: int | None = None,
 ) -> list[Placement]:
-    """Enumerate all reachable landing placements via BFS (supports tucks and spins).
+    """Enumerate all reachable landing placements (supports tucks and spins).
 
     Args:
         board: (20, 10) binary uint8 board (0=empty, 1=occupied).
         spawn_ori: NES orientation index (0..18) of the active piece.
         spawn_x: Spawn column (default 5).
         spawn_y: Spawn row (default 0).
-        max_moves_per_drop: Optional horizontal/rotation moves allowed per row of gravity
-            drop (e.g. `gravity_frames // 2` under tap-release). None disables gravity
+        gravity_frames: NES NTSC frames per gravity row drop (e.g. 6 for lvl 9, 3 for
+            lvl 18, 2 for lvl 19-28, 1 for lvl 29+). Models exact 30 Hz tapping/rolling
+            (2 frames per lateral/rotation move, carrying release cooldown across rows).
+        max_moves_per_drop: Legacy fallback when `gravity_frames` is None; converted via
+            `gravity_frames = max_moves_per_drop * 2`. If both are None, disables gravity
             pruning (full geometric reachability).
     """
     start = (spawn_x, spawn_y, spawn_ori)
     if not is_valid_pose(board, spawn_x, spawn_y, spawn_ori):
         return []
 
+    if gravity_frames is None and max_moves_per_drop is not None:
+        gravity_frames = max(1, max_moves_per_drop * 2)
+
     parent: dict[tuple[int, int, int], tuple[int, int, int] | None] = {start: None}
-    # Track minimum lateral/rotation moves used to reach each (x, y, ori)
-    lateral_cost: dict[tuple[int, int, int], int] = {start: 0}
-    queue: deque[tuple[int, int, int]] = deque([start])
     landings: list[tuple[int, int, int]] = []
 
-    while queue:
-        x, y, ori = queue.popleft()
-        lat = lateral_cost[(x, y, ori)]
-
-        can_drop = is_valid_pose(board, x, y + 1, ori)
-        if not can_drop:
-            landings.append((x, y, ori))
-
-        # 1. Expand horizontal and rotation moves BEFORE dropping so normal placements
-        #    align at the top first and only slide at lower y for genuine tucks/spins.
-        can_move_laterally = True
-        if max_moves_per_drop is not None:
-            # Reserve 1 step before each gravity tick so a piece never locks mid-move.
-            budget = (y - spawn_y + 1) * max_moves_per_drop - 1
-            can_move_laterally = (lat + 1) <= budget
-
-        if can_move_laterally:
-            neighbors = (
+    if gravity_frames is None:
+        queue: deque[tuple[int, int, int]] = deque([start])
+        while queue:
+            x, y, ori = queue.popleft()
+            can_drop = is_valid_pose(board, x, y + 1, ori)
+            if not can_drop:
+                landings.append((x, y, ori))
+            for nx, ny, nori in (
                 (x - 1, y, ori),
                 (x + 1, y, ori),
                 (x, y, ROTATE_A[ori]),
                 (x, y, ROTATE_B[ori]),
-            )
-            for nx, ny, nori in neighbors:
+            ):
                 if nori == ori and nx == x:
                     continue
                 nxt = (nx, ny, nori)
                 if nxt not in parent and is_valid_pose(board, nx, ny, nori):
                     parent[nxt] = (x, y, ori)
-                    lateral_cost[nxt] = lat + 1
                     queue.append(nxt)
-
-        # 2. Gravity / soft-drop transition (advances y without consuming lateral budget).
-        if can_drop:
-            nxt = (x, y + 1, ori)
-            if nxt not in parent:
-                parent[nxt] = (x, y, ori)
-                lateral_cost[nxt] = lat
-                queue.append(nxt)
+            if can_drop:
+                nxt = (x, y + 1, ori)
+                if nxt not in parent:
+                    parent[nxt] = (x, y, ori)
+                    queue.append(nxt)
+    else:
+        # Exact 30 Hz frame-clock search: start_t=1 matches NES spawn-frame gravity phase,
+        # each tap/rotation costs 2 frames (ON + OFF), and dropping advances t to at least
+        # row_end (carrying any 1-frame release cooldown into the next row).
+        best_t: dict[tuple[int, int, int], int] = {start: 1}
+        heap: list[tuple[int, int, int, int]] = [(1, spawn_x, spawn_y, spawn_ori)]
+        inf = 1_000_000
+        while heap:
+            t, x, y, ori = heapq.heappop(heap)
+            if t > best_t[(x, y, ori)]:
+                continue
+            row_end = (y - spawn_y + 1) * gravity_frames
+            can_drop = is_valid_pose(board, x, y + 1, ori)
+            if not can_drop:
+                landings.append((x, y, ori))
+            limit = row_end - (1 if not can_drop else 0)
+            if t < limit:
+                nt = t + 2
+                for nx, ny, nori in (
+                    (x - 1, y, ori),
+                    (x + 1, y, ori),
+                    (x, y, ROTATE_A[ori]),
+                    (x, y, ROTATE_B[ori]),
+                ):
+                    if nori == ori and nx == x:
+                        continue
+                    nxt = (nx, ny, nori)
+                    if nt < best_t.get(nxt, inf) and is_valid_pose(board, nx, ny, nori):
+                        best_t[nxt] = nt
+                        parent[nxt] = (x, y, ori)
+                        heapq.heappush(heap, (nt, nx, ny, nori))
+            if can_drop:
+                nt = max(row_end, t)
+                nxt = (x, y + 1, ori)
+                if nt < best_t.get(nxt, inf):
+                    best_t[nxt] = nt
+                    parent[nxt] = (x, y, ori)
+                    heapq.heappush(heap, (nt, x, y + 1, ori))
 
     # Deduplicate resulting afterstates, keeping shortest waypoint path.
     unique: dict[tuple[bytes, int], Placement] = {}
@@ -355,6 +390,7 @@ class TetrisPlacementEnv:
         game_over_penalty: float = 5.0,
         render_mode: str | None = None,
         max_pieces: int = 1_000,
+        max_lines: int | None = None,
     ):
         self.level = level
         self.line_weight = line_weight
@@ -362,6 +398,7 @@ class TetrisPlacementEnv:
         self.survival_bonus = survival_bonus
         self.game_over_penalty = game_over_penalty
         self.max_pieces = max_pieces
+        self.max_lines = max_lines
         self.env = Tetris.make_env(
             level=level,
             reward_mode="lines",
@@ -373,7 +410,8 @@ class TetrisPlacementEnv:
         self._base = self.env.unwrapped
         self._render = render_mode == "human"
         self._current_level = level
-        self._max_moves_per_drop = max(1, gravity_frames_for_level(level) // 2)
+        self._gravity_frames = gravity_frames_for_level(level)
+        self._max_moves_per_drop = max(1, self._gravity_frames // 2)
         self._last_action = _ACT_NOOP
         self._pieces_placed = 0
         self._total_lines = 0
@@ -382,7 +420,8 @@ class TetrisPlacementEnv:
     def _sync_level(self) -> int:
         cur_level = max(self.level, int(self._base.ram[0x0044]))
         self._current_level = cur_level
-        self._max_moves_per_drop = max(1, gravity_frames_for_level(cur_level) // 2)
+        self._gravity_frames = gravity_frames_for_level(cur_level)
+        self._max_moves_per_drop = max(1, self._gravity_frames // 2)
         return cur_level
 
     def _binary_board(self) -> np.ndarray:
@@ -454,7 +493,7 @@ class TetrisPlacementEnv:
             ori,
             spawn_x=x,
             spawn_y=y,
-            max_moves_per_drop=self._max_moves_per_drop,
+            gravity_frames=self._gravity_frames,
         )
         return board, next_type, placements
 
@@ -477,15 +516,25 @@ class TetrisPlacementEnv:
         info: dict = {}
 
         # Closed-loop waypoint follower while current piece is active (play_state == 1).
+        # Track frames spent on current row `y` (observable from pixels) to compensate
+        # for 1-frame NES input latency right before a gravity tick.
+        prev_y: int | None = None
+        frames_on_row = 0
         for _ in range(600):
             x, y, ori, play_state = self._piece_state()
             if play_state != 1:
                 break
+            if y != prev_y:
+                prev_y = y
+                frames_on_row = 0
+            else:
+                frames_on_row += 1
+            eff_y = y + (1 if frames_on_row + 1 >= self._gravity_frames else 0)
 
             # Advance past already-satisfied waypoints
             while wp_idx < len(waypoints):
                 wx, wy, wori = waypoints[wp_idx]
-                if x == wx and ori == wori and y >= wy:
+                if x == wx and ori == wori and eff_y >= wy:
                     wp_idx += 1
                 else:
                     break
@@ -498,6 +547,10 @@ class TetrisPlacementEnv:
                     action = _ACT_RIGHT
                 elif x > wx:
                     action = _ACT_LEFT
+                elif wp_idx < len(waypoints) - 1:
+                    # Wait for natural gravity before an upcoming tuck/spin;
+                    # holding DOWN would soft-drop lock on contact.
+                    action = _ACT_NOOP
                 else:
                     action = _ACT_DOWN
             else:
@@ -519,12 +572,19 @@ class TetrisPlacementEnv:
         self._pieces_placed += 1
         self._total_lines = new_lines
         self._total_score = int(self._base._score)
+        prev_level = self._current_level
         cur_level = self._sync_level()
 
-        truncated = (not terminated) and (self._pieces_placed >= self.max_pieces)
+        truncated = (not terminated) and (
+            self._pieces_placed >= self.max_pieces
+            or (self.max_lines is not None and self._total_lines >= self.max_lines)
+        )
 
         reward = self.survival_bonus + compute_line_reward(
-            d_lines, line_weight=self.line_weight, reward_mode=self.reward_mode
+            d_lines,
+            line_weight=self.line_weight,
+            reward_mode=self.reward_mode,
+            level=prev_level,
         )
         if terminated:
             reward -= self.game_over_penalty
@@ -546,6 +606,7 @@ class TetrisPlacementEnv:
             "score": self._total_score,
             "pieces": self._pieces_placed,
             "current_level": cur_level,
+            "gravity_frames": self._gravity_frames,
             "max_moves_per_drop": self._max_moves_per_drop,
             "actual_board": board,
             **info,
@@ -590,6 +651,7 @@ class SimTetrisPlacementEnv:
         survival_bonus: float = 0.1,
         game_over_penalty: float = 5.0,
         max_pieces: int = 1_000,
+        max_lines: int | None = None,
     ):
         self.level = level
         self.line_weight = line_weight
@@ -597,8 +659,12 @@ class SimTetrisPlacementEnv:
         self.survival_bonus = survival_bonus
         self.game_over_penalty = game_over_penalty
         self.max_pieces = max_pieces
+        self.max_lines = max_lines
+        self._ep_start_level = level
+        self._ep_max_lines = max_lines
         self._current_level = level
-        self._max_moves_per_drop = max(1, gravity_frames_for_level(level) // 2)
+        self._gravity_frames = gravity_frames_for_level(level)
+        self._max_moves_per_drop = max(1, self._gravity_frames // 2)
         self._rng = np.random.default_rng()
         self._board = np.zeros((BOARD_ROWS, BOARD_COLS), dtype=np.uint8)
         self._cur_type = 0
@@ -614,15 +680,24 @@ class SimTetrisPlacementEnv:
             piece = int(self._rng.integers(0, NUM_PIECE_TYPES))
         return piece
 
-    def reset(self, seed: int | None = None) -> tuple[np.ndarray, int, list[Placement]]:
+    def reset(
+        self,
+        seed: int | None = None,
+        *,
+        level: int | None = None,
+        max_lines: int | None = None,
+    ) -> tuple[np.ndarray, int, list[Placement]]:
         if seed is not None:
             self._rng = np.random.default_rng(seed)
+        self._ep_start_level = self.level if level is None else level
+        self._ep_max_lines = self.max_lines if max_lines is None else max_lines
         self._board = np.zeros((BOARD_ROWS, BOARD_COLS), dtype=np.uint8)
         self._pieces_placed = 0
         self._total_lines = 0
         self._total_score = 0
-        self._current_level = self.level
-        self._max_moves_per_drop = max(1, gravity_frames_for_level(self.level) // 2)
+        self._current_level = self._ep_start_level
+        self._gravity_frames = gravity_frames_for_level(self._ep_start_level)
+        self._max_moves_per_drop = max(1, self._gravity_frames // 2)
         self._cur_type = self._sample_piece_type(None)
         self._next_type = self._sample_piece_type(self._cur_type)
         return self.get_state()
@@ -634,7 +709,7 @@ class SimTetrisPlacementEnv:
             cur_ori,
             spawn_x=5,
             spawn_y=0,
-            max_moves_per_drop=self._max_moves_per_drop,
+            gravity_frames=self._gravity_frames,
         )
         return self._board, self._next_type, placements
 
@@ -645,13 +720,13 @@ class SimTetrisPlacementEnv:
         self._board = placement.board
         self._pieces_placed += 1
         self._total_lines += d_lines
-        self._total_score += _NES_LINE_SCORES[min(d_lines, 4)] * (
-            self._current_level + 1
+        prev_level = self._current_level
+        self._total_score += _NES_LINE_SCORES[min(d_lines, 4)] * (prev_level + 1)
+        self._current_level = nes_level_for_lines(
+            self._ep_start_level, self._total_lines
         )
-        self._current_level = nes_level_for_lines(self.level, self._total_lines)
-        self._max_moves_per_drop = max(
-            1, gravity_frames_for_level(self._current_level) // 2
-        )
+        self._gravity_frames = gravity_frames_for_level(self._current_level)
+        self._max_moves_per_drop = max(1, self._gravity_frames // 2)
 
         self._cur_type = self._next_type
         self._next_type = self._sample_piece_type(self._cur_type)
@@ -662,13 +737,22 @@ class SimTetrisPlacementEnv:
             cur_ori,
             spawn_x=5,
             spawn_y=0,
-            max_moves_per_drop=self._max_moves_per_drop,
+            gravity_frames=self._gravity_frames,
         )
         terminated = len(next_placements) == 0
-        truncated = (not terminated) and (self._pieces_placed >= self.max_pieces)
+        truncated = (not terminated) and (
+            self._pieces_placed >= self.max_pieces
+            or (
+                self._ep_max_lines is not None
+                and self._total_lines >= self._ep_max_lines
+            )
+        )
 
         reward = self.survival_bonus + compute_line_reward(
-            d_lines, line_weight=self.line_weight, reward_mode=self.reward_mode
+            d_lines,
+            line_weight=self.line_weight,
+            reward_mode=self.reward_mode,
+            level=prev_level,
         )
         if terminated:
             reward -= self.game_over_penalty
@@ -679,6 +763,7 @@ class SimTetrisPlacementEnv:
             "score": self._total_score,
             "pieces": self._pieces_placed,
             "current_level": self._current_level,
+            "gravity_frames": self._gravity_frames,
             "max_moves_per_drop": self._max_moves_per_drop,
             "actual_board": self._board,
         }

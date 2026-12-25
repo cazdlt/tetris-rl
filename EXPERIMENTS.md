@@ -7,6 +7,37 @@ Registro cronológico de experimentos, configuraciones y métricas observadas.
 - Python `3.14.8` (`requires-python = ">=3.13,<3.15"`)
 - `gymnasium==1.4.0`, `nes-py==9.0.1`, `gym-tetris==4.0.0`, `torch==2.16.0`, `numpy==2.5.5`
 - Repos embebidos `nes-py/` y `gym-tetris/` eliminados (commits `c509954` y `5cec8f0`).
+
+## Pre-Experimento 1 — Historia inicial, migración y herramientas evaluadas
+
+Contexto previo al primer entrenamiento (sesiones `01–04`, commits `be8ebd2` → `5cec8f0`):
+
+- **Estado heredado de 2022 (`e43e2bc`):** `DeepQAgent` era un stub, `main.py` combinaba `CartPole` (continuo) con `QAgent` (tabular), `Cartpole.solve_condition` verificaba `last_reward == 20`, el `.so` de `nes-py` estaba compilado para Python `3.9` (entorno inexistente) y `TetrisGymEnv._get_reward()` literalmente retornaba **`420` fijo**.
+- **Migración a `gymnasium` + `uv` + NumPy 2.x (`f78ed56`, `795ba17`):** al levantar Python `3.12` aparecieron dos `OverflowError: uint8` por NumPy 2.x (`nes_py/_rom.py` y `gym_tetris/tetris_env.py::_read_bcd`). Se parchearon ambos repos embebidos pensando que estaban abandonados, se eliminaron los entornos de juguete (`FrozenLake`, `Taxi`, `CartPole`), se fijó `copy_screen=True` en `TetrisGymEnv` (`~0.051 ms` por frame `240×256×3` `uint8`, ~`184 KB`) y se verificó `check_env` sin warnings.
+- **Giro con upstream (`c509954`, `5cec8f0`):** al revisar los remotos de `Kautenja`, upstream sí había revivido (**`nes-py 9.0.1`** jun 2026 y **`gym-tetris 4.0.0`**, nativos en `gymnasium 1.x` con wheels precompilados `macosx_11_0_arm64` para Python `3.13/3.14`). Se movió únicamente la lógica propia (`level`, `_set_level`, `_skip_start_screen`, `_did_reset`) a `TetrisGymEnv` y se eliminaron los repos embebidos.
+- **Gotchas de entorno/sandbox:** abrir ventanas GUI (`render=True` con `pyglet`) falla dentro del sandbox por errores XPC de macOS (`hiservices-xpcservice` / `view-bridge`), y `uvx ruff` falla dentro del sandbox al escribir temporales en `/Users/<user>/.local/share/uv/tools`; ambos requieren ejecutarse fuera del sandbox.
+- **Tracking (`JSONL` vs `MLflow` / `Aim` / `Trackio`):** se descartaron `MLflow`, `Aim` y `Trackio` por sobrecarga/dependencias innecesarias para un proyecto local sin interés en curvas en vivo; se eligió `JSONL` + `matplotlib`/`seaborn`.
+- **Evaluación de `PufferLib` (descartado):** su stack rápido (`PuffeRL` / `Ocean`) usa C/CUDA para Linux + NVIDIA y **no tiene kernels MPS en Apple Silicon**. Además, no acelera `nes-py` por sí solo (su velocidad proviene de entornos propios en C/CUDA).
+- **Restricción de juego competitivo en vivo:** la lectura de RAM (`self._board`) se usa **únicamente** en entrenamiento / *reward shaping*. En inferencia real el agente no debe leer RAM oculta (LFSR, contadores internos de gravedad/DAS/ARE), solo información visible en pantalla/HUD (`BOARD_ROI`, `NEXT_PIECE_ROI`, `LEVEL`).
+- **Google Colab A100 (evaluado en sesión `11`, post-Exp. 16):** no hay integración directa para lanzar runtimes desde aquí. Según el profiling, **sí rinde para `AfterstateAgent --sim`** (`>90%` del tiempo es `opt_step` en GPU vs `0.51 ms/pc` del simulador; además CUDA + TF32 + `torch.compile` sí aceleran allí) y **aporta muy poco para PPO con NES real** (el cuello de botella son los workers CPU de `nes-py`).
+
+### Comparación `AsyncVectorEnv` vs. `nes_py.VectorNESEmulator`
+
+| Aspecto | `gymnasium.vector.AsyncVectorEnv` *(elegido)* | `nes_py.VectorNESEmulator` *(descartado por ahora)* |
+| --- | --- | --- |
+| **Paralelismo** | `N` procesos Python + `shared_memory` para RGB | `N` emuladores C++ en **un solo proceso** |
+| **Overhead IPC** | Medio (`Pipe` por step + copia a `shared_memory`) | **Cero** IPC Python |
+| **Compatibilidad con `TetrisGymEnv`** | **100% inmediata** (reusa `level`, `survival_v*`, `FrameSkip`, `JoypadSpace`) | Requiere reimplementar `_skip_start_screen()`, `_did_reset()`, `JoypadSpace` y `survival_v*` sobre `ram_values()` |
+| **Aislamiento de fallos** | Un worker muerto no tumba el resto | Todo vive en el mismo proceso |
+| **Cuándo conviene** | Iterar rápido (`4–8` envs) | Si IPC pasa a ser cuello de botella (`16–64` envs en PPO) |
+
+### Decisiones de arquitectura, ideas discutidas y descartadas
+
+- **ViT / Transformer puro desde cero sobre píxeles `84×84` (descartado):** sin sesgo inductivo espacial gasta demasiadas muestras aprendiendo bordes y bloques; se priorizó `Nature` → `IMPALA` → `ResNet-KataGo`.
+- **Híbrido `ResNet + Row-Transformer` (pendiente):** tratar las 20 filas como 20 tokens (atención `20×20` barata) para capturar dependencias largas verticales; quedó en espera frente a `KataGoAfterstateNet` y `Afterstate PPO`.
+- **Separación `EXPERIMENTS.md` vs. `NOTES.md`:** `EXPERIMENTS.md` registra la cronología, resultados y plan de experimentos; `NOTES.md` solo *gotchas* y referencia técnica viva.
+- **Eficiencia medida por *tiempo de reloj*, no por piezas:** se descartó meter búsqueda `2-ply` estilo Gumbel dentro del *training loop* por costar `~5–8×` más tiempo de pared por pieza.
+- **`early stopping` en Afterstate TD (descartado):** en este régimen suelen aparecer mesetas largas seguidas de saltos, así que un corte automático arriesga frenar antes de tiempo.
 - Variantes de reward expuestas en `rl/environments/tetris.py` (`REWARD_MODES`). `TetrisGymEnv._get_reward()` despacha según `reward_mode`:
   - `lines`: solo líneas completadas *(upstream)*.
   - `score`: solo delta de puntaje *(upstream)*.
@@ -193,12 +224,13 @@ Aplicadas sobre el código base (no activas en `task-25`, que ya corría con la 
 - **Menor overhead por paso/update (`rl/agents/deep_q_agent.py`):**
   - `_online_stack` preasignado `(1, frame_stack, 84, 84)` en lugar de `deque` + `np.stack` en cada `pick_action`.
   - `optimizer.zero_grad(set_to_none=True)` en `_optimize_step()`.
+  - Transferencia de frames en `uint8` al dispositivo (`_to_tensor` convierte y divide `/ 255.0` en GPU/CPU), ahorrando **`4×` ancho de banda** frente a `float32`.
   - `DuelingQNetwork` disponible vía `arch="dueling"` / `dueling=True` y `ImpalaQNetwork` vía `arch="impala"` en `DeepQAgent`.
 - **Correcciones y utilidades pre-Experimento 3:**
-  - `Agent.reset_episode()` al inicio de `solve_episode()` y separación `dones` (`terminated`) vs. `episode_ends` (`terminated or truncated`) en `ReplayBuffer`.
+  - `Agent.reset_episode()` al inicio de `solve_episode()` (antes `test()` no limpiaba `_online_stack` y mezclaba los primeros 3 frames entre episodios de evaluación) y separación `dones` (`terminated`) vs. `episode_ends` (`terminated or truncated`) en `ReplayBuffer`.
   - `torch.manual_seed(seed)` en `Experiment._reset_seeds`.
   - `FrameSkip` copia solo el frame final (`copy_screen=False` dentro de `TetrisA-v4`).
-  - Schedule ε-greedy cambiado de cóncavo `(1 - ep/N)**0.5` a **lineal con piso** (`1.0 → 0.05` en el primer `70%`).
+  - Schedule ε-greedy cambiado de cóncavo `(1 - ep/N)**0.5` (que mantenía `eps > 0.50` durante el **75%** del entrenamiento y no bajaba de `0.14` hasta el episodio `98/100`) a **lineal con piso** (`1.0 → 0.05` en el primer `70%`).
   - Verificación de ROIs en frame real (`current_piece=Ih`, `next_piece=Sh`): `BOARD_ROI=(48, 208, 96, 176)` exacto (`y=0..6, x=24..54` tras recorte), `NEXT_PIECE_ROI=(112, 144, 192, 224)` centrado (`y=8..22, x=4..26`).
   - Checkpointing `save()`/`load()` en `DeepQAgent`: `best.pt` solo `online_net` (`include_optimizer=False`, `~4.5–13 MB`), `final.pt` completo (`~18–53 MB`).
 
@@ -293,7 +325,7 @@ Aplicadas sobre el código base (no activas en `task-25`, que ya corría con la 
 - **Test greedy (`5` eps):**
   - Retorno promedio: **`-29.27`** (mejor test de la serie; `ep 4`: **`-18.35`** en `457` pasos), pasos avg: **`455.4`**, score avg: `0.2`, líneas: **`0`**
 
-## Resumen comparativo (Exp. 1 – 6)
+## Resumen comparativo (Exp. 1 – 22b)
 
 | Exp | Arquitectura | Reward | `skip` | `train_every` | Eps | Duración | Train ret avg | Test ret avg (greedy) | Pasos test avg | Líneas (train/test) | Throughput |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -313,6 +345,13 @@ Aplicadas sobre el código base (no activas en `task-25`, que ya corría con la 
 | 14 | **`Afterstate CNN`** (`20×10`, BFS *tucks*, `next`) | `+0.1/pc + lines²` | — | `1` *(off-policy)* | 400 | **`12.1m`** | `-0.53` *(últ. 40)* | **`+1.44`** | **`38.4 pcs`** | **`265 / 11 (avg 2.2, max 4)`** | `~15.6 pcs/s` *(mps)* |
 | 15 | **`Afterstate CNN`** (`20×10`, `--sim`, BFS, `next`) | `+0.1/pc + lines²` | — | `2` *(off-policy)* | 1500 | `13.4m` | `+3.14` *(pico `ep 1200`)* | `+1.23` *(NES real)* | `37.3 pcs` | `3449 / 21 (avg 2.1, max 3)` | **`~65.0 pcs/s`** *(mps)* |
 | 16 | **`Afterstate ResNet-KataGo`** (`20×10`, `--sim`, BFS, `next`, Polyak) | `nes` (`2/5/15/60`, `+0.01/pc`) | — | `2` *(off-policy)* | 1000 | `52.1m` | **`+5.75`** *(pico `ep 401`)* | **`+4.25` 1-ply / `+17.72` 2-ply** *(`best.pt`, NES real)* | **`45.5 / 61.6 pcs`** | **`2849 / 109 (2-ply avg 10.9, max 21)`** | `~12.8 pcs/s` *(mps)* |
+| 17 | `Afterstate ResNet` (`TD(n)` ablation `n=1,3,5`) | `nes` (`lw=2.0`, `b=10`) | — | `4` *(off-policy)* | `300×3` | `21.2m` | `n=1` domina (`+5.86` vs `+2.08` / `-0.86`) | `eval Sim`: `n=1` **`5.15`** vs `3.05` / `1.90` | — | `max=11` (`n=1`) | — |
+| 18 | `Afterstate ResNet-KataGo` (`c=64`, `TD(0)`, `lw=2.0`, `b=10`) | `nes` (`lw=2.0`, `b=10`) | — | `4` *(off-policy)* | 1500 | `43.1m` | `+7.48` *(pico `ep 700`)* | `+6.47` 1-ply / `+25.76` 2-ply *(`best.pt`, NES)* | `46.6 / 69.2 pcs` | `4374 / 5.40` (1-ply) · `14.27` (2-ply `k=16`) | `~23.8 pcs/s` *(mps)* |
+| 19 | **`AfterstatePPO ResNet`** (`lvl 9`, `smooth_l1`) | `nes` (`lw=2.0`, `b=10`) | — | `1024×2` | `41k` pcs | `25.4m` | `+3.47` *(upd 40)* | **`+31.00` 1-ply / `+117.09` 2-ply** *(NES)* | `79.5 / 168.9 pcs` | `16.07` (1-ply) · **`57.60`** (2-ply) | `~27.0 pcs/s` *(mps)* |
+| 20 | **`AfterstatePPO ResNet`** (`--resume` → `123k` pcs, `lvl 9`) | `nes` (`lw=2.0`, `b=10`) | — | `1024×2` | `123k` pcs | `50.9m` | `+55.27` *(upd 70)* | **`+341.24` 1-ply / `+458.13` 2-ply** *(NES, post-fix)* | `244.3 / 500.0 pcs` | `82.67` (`4L=36`) · **`196.07`** (`15/15` trunc.) | `~27.4 pcs/s` *(mps)* |
+| 21 | **`AfterstatePPO ResNet`** (`lvl 18`, `HL-Gauss 61`, `max=1000`) | `nes` (`lw=2.0`) | — | `1024×2` | `82k` pcs | `48.8m` | `+102.17` *(upd 80)* | `+269.37` 1-ply / **`+887.80`** 2-ply *(NES)* | `230.5 / 1000.0 pcs` | `78.07` (`4L=24`) · **`398.0`** (`5/5 lvl 45`) | `~29.5 pcs/s` *(mps)* |
+| 22 | **`AfterstatePPO ResNet`** (`lvl 18`, `nes_score`, `HL-Gauss 101`) | `nes_score` (`lw=1.0`) | — | `1024×2` | `82k` pcs | `46.7m` | `eval 62k` *(upd 80)* | `72k` (`tr=8.1%`) 1-ply / `185k` (`tr=0%`) 2-ply *(NES)* | `170.6 / 516.4 pcs` | `54.30` (`4L=11`) · `193.0` (`4L=0`) | `~29.6 pcs/s` *(mps)* |
+| 22b | `2-ply` Gumbel root prior (`Exp. 22`, `3` eps `Sim`, `max=350`) | `nes_score` | — | *(inferencia)* | — | `3.8m` | — | **`pw=1.0`: `144.5k`** (`tr=7.5%`, `pts/L=1,351`) vs `pw=0`: `122.5k` (`tr=1.0%`) | `300.0 / 350.0 pcs` | `107.0` (`4L=6`) vs `132.7` (`4L=1`) | — |
 
 ### Conclusiones de la tanda nocturna
 
@@ -339,6 +378,7 @@ Aplicadas sobre el código base (no activas en `task-25`, que ya corría con la 
 - **Verificación de `survival_v3` sobre esos mismos episodios:**
   - `Exp5 Dueling v2 (spread, seed=102)`: **`+0.76`** (`row_pot*4 = +15.20`)
   - `Exp6 IMPALA v2 (pillar, seed=103)`: **`-5.12`** (`row_pot*4 = +5.28`)
+- **Artefactos visuales generados (no embebidos en repo, guardados en sesión `05`):** `/Users/andreszamora/.gemini/antigravity/brain/dd721f09-e5f0-4436-9e9d-08cb96096780/{checkpoints_comparison.png, exp7_survival_v3.png, ppo_exp9_exp10.png}` (comparación de tableros de `IMPALA` pilar vs `Dueling` abierto, `Exp. 7` con `survival_v3` y `PPO v3` vs `PPO v4`).
 
 ## Experimento 7 — `Nature` + `survival_v3` (prueba corta de señal, `level=9`, `mps`)
 
@@ -476,6 +516,7 @@ Revisión completa de los bucles de entrenamiento, reward shaping, agentes y che
 - **Auditoría `final.pt` (`seeds 100–104`):**
   - **Greedy:** `ret=-1.09`, `len=819.8`, **`locks=23.6`**, `holes=69.0`, **`bump=15.8`**, **`max_row=7.4`**, `lines=0`. Acciones: **`down 29%, left 28%, right 22%, B 21%, NOOP 1%, A 0%`**.
   - **Stochastic:** `ret=-3.18`, `len=838.2`, `locks=23.2`, `holes=71.4`, `bump=19.2`, `max_row=7.6`, `lines=0`. Acciones: `down 26%, left 24%, B 18%, right 17%, NOOP 9%, A 6%`.
+- **Rollouts observados en vivo (GUI NES, `final.pt`):** `greedy seed=100`: `798` pasos, `ret=-2.02`, `score=21`; `greedy seed=101`: `767` pasos, `ret=-3.36`, `score=11`; `stochastic seed=102`: `773` pasos, `ret=-9.38`, `score=10` (visualmente todavía caótico).
 - **Lectura clave:** primera curva de aprendizaje monotónica en todos los bloques (`-10.00 → -0.81`), sin colapso en `greedy` gracias a `tap_release`, máximo histórico de piezas colocadas (`23.6`) y tablero más plano (`bump=15.8`, `max_row=7.4`). El principal freno restante es el alto número de huecos (`69.0`) y que la política aún no ha convergido (`ent=1.41`).
 
 ## Experimento 12 — `PPOAgent` (`Nature`, `survival_v5`, `tap_release=True`, `256k` pasos, `mps`)
@@ -532,6 +573,10 @@ Revisión completa de los bucles de entrenamiento, reward shaping, agentes y che
   - **Retorno promedio: `+1.44`**, **piezas promedio: `38.4`**, **líneas promedio: `2.20` (`11` líneas totales, `max=4` en un episodio)** — primer agente en toda la bitácora que limpia líneas de forma consistente en `test` greedy (Exp. 1–13 sacaron `0` líneas en test).
   - **Rollouts verificados en vivo (GUI NES, `final.pt`, greedy):** `seed=1042`: `45` piezas, `4` líneas, `score=2043`, `ret=+5.50`; `seed=1043`: `42` piezas, `3` líneas, `score=1399`, `ret=+2.20`; `seed=1044`: `35` piezas, `2` líneas, `score=997`, `ret=+0.50`.
 - **Lectura clave:** la combinación **Afterstate CNN `20×10` + BFS (*tucks/spins*) + Double-TD** aprendió sola a evitar huecos y limpiar líneas **sin ningún reward shaping manual**, con solo `11.3k` piezas (`12 min`) y todavía lejos de saturar.
+- **Verificaciones previas al lanzamiento de Exp. 14–15 (sesión `09`):**
+  - **T-Spin Double forzado en el BFS:** tablero con techo en `(17, 3)` y pozo T; caída vertical y deslizamientos laterales bloqueados (`False`), mientras el BFS encontró `((4, 0, 1), (4, 18, 1), (4, 18, 2))` (baja como `Tr` y rota `Tr → Td` bajo el techo, `d_lines=2`).
+  - **Smoke test Exp. 14 (`8.7s`, CPU, `5` eps):** `3` líneas en train y `1.00` línea/ep en test greedy (`2/2` eps).
+  - **Compuerta `100.00%` pre-`SimTetrisPlacementEnv`:** la primera verificación cerró en `39/40` (`97.5%`). Tras dos fixes en `placements.py` (`-1` paso de margen en el presupuesto de gravedad del BFS y preservar transiciones lateral↔rotación en `_extract_waypoints()`), alcanzó **`597/597` (`100.00%`)** contra el NES real (**`311/311`** con política de Exp. 14, **`286/286`** con política aleatoria y T-Spin Double en vivo).
 
 ## Experimento 15 — `AfterstateAgent` escalado sobre `SimTetrisPlacementEnv` (`1,500` eps, `test` en NES real, `mps`)
 
@@ -576,6 +621,7 @@ Revisión completa de los bucles de entrenamiento, reward shaping, agentes y che
   1. `KataGoAfterstateNet` + reward `nes` + Polyak rompió claramente el techo de `2.2` líneas/ep (llegando a `4.40` líneas/ep en 1-ply y **`10.90` líneas/ep en 2-ply**, `max=21`, todo en el NES real sin ningún shaping de huecos).
   2. El *2-ply lookahead* estilo StackRabbit multiplicó el desempeño **`2.5×–3.5×`** gratis sobre la misma red `V(s')`.
   3. Aun con Polyak y LR decay, TD(0) off-policy volvió a degradarse después del pico en `ep 363–401` (`loss: 0.08 → 0.21`), confirmando que el siguiente salto estructural está en **Afterstate PPO** (GAE on-policy sin *deadly triad*) o **TD n-step / checkpointing por evaluación periódica**.
+- **Nota sobre el smoke test previo (`10.7s`, `10` eps, `136` updates):** sacó **`7.50` líneas/ep (`max=10`) en 1-ply NES real** — triplicando de golpe a Exp. 14/15. Parecía contradecir el `ep 101` de Exp. 16 solo porque `eps_decay_frac=0.3` bajó `eps` a `0.02` en **3 episodios** en el smoke test frente a **300 episodios** en Exp. 16.
 
 ## Auditoría técnica, optimizaciones MPS y piloto de calibración (post-Exp. 16)
 
@@ -786,6 +832,7 @@ Se implementó `n_step` (`TD(n)`) en `AfterstateAgent` (`flush_nstep()` en trunc
 - **Control `Sim` (`seed=1042..1056`, `final.pt`, 1-ply):** `avg=88.20`, `min=34`, **`max=189`** (`[71, 43, 189, 50, 71, 70, 34, 153, 77, 154, 85, 40, 90, 107, 89]`).
 - **Bug de evaluación encontrado y corregido en `TetrisPlacementEnv._wait_for_active_piece()` (`rl/environments/placements.py`):**
   - Síntoma: las evaluaciones iniciales en NES real cortaban casi todas cerca de `56–67` líneas (`15/15` en `2-ply` entre `56–61` líneas), incluso con `ram[0x0058]=0` y filas `0..10` completamente vacías.
+  - Pista previa al trazo de RAM: en `ep=12` (`pcs=149, lines=57`) solo quedaban `149×4 − 57×10 = 26` celdas (`<3` filas) al momento del supuesto *game over*, y en `seed=1042` (`157` piezas) **`155/156`** colocaciones fueron exactas.
   - Causa raíz (traza RAM): tras un *line clear* (`ps=4`), NES Tetris pone `play_state=1` (`0x0048`) y el nuevo `ori` (`0x0042`) **antes** de resetear `(x, y)` (`0x0060`, `0x0061`) a `(5, 0)` (p. ej. `w[15] x=8 y=10 ori=8 ps=1`). `_wait_for_active_piece()` retornaba antes de tiempo, el BFS detectaba colisión contra los bloques recién fijados, devolvía `[]` y `step()` marcaba falso *game over*.
   - Fix: esperar `play_state == 1 and x == 5 and y <= 1 and 0 <= ori < len(PIECE_OFFSETS)`. Solo afectaba evaluación en NES real (Exp. 15–20 entrenaron `100%` en `SimTetrisPlacementEnv`).
 - **Evaluación greedy en NES real (`15` eps, `seed=1100..1114`):**
@@ -848,7 +895,142 @@ Se implementó `n_step` (`TD(n)`) en `AfterstateAgent` (`flush_nstep()` en trunc
     - **`5/5` partidas truncadas en `1,000` piezas (`0` game overs)**, llegando todas a **`level 45`**.
     - Promedio: **`lines=398.0` (`397–399`, `0.398 lines/piece`, `99.5%` del máximo teórico `0.400`)**, **`score=503,867` (`497,819–516,713`)**, **`ret=+887.80`**.
     - Clears totales (`5,000` pcs): `1L=1,413, 2L=265, 3L=16, 4L=0` (`~8.9 pcs/s`).
+    - Desglose por episodio (por esto se canceló `task-312` a los `25m24s` al correr `15` eps sin morir):
+      - `ep 0`: `399` líneas, `lvl 45`, `504,634` pts, `ret=+889.00`, `1L=282 / 2L=54 / 3L=3 / 4L=0` (`110.6s`, `9.0 pcs/s`)
+      - `ep 1`: `398` líneas, `lvl 45`, `497,819` pts, `ret=+872.00`, `1L=281 / 2L=57 / 3L=1 / 4L=0` (`114.0s`, `8.8 pcs/s`)
+      - `ep 2`: `398` líneas, `lvl 45`, `500,027` pts, `ret=+881.00`, `1L=278 / 2L=57 / 3L=2 / 4L=0` (`119.0s`, `8.4 pcs/s`)
+      - `ep 3`: `398` líneas, `lvl 45`, `516,713` pts, `ret=+914.00`, `1L=273 / 2L=54 / 3L=6 / 4L=0` (`111.8s`, `8.9 pcs/s`)
+      - `ep 4`: `397` líneas, `lvl 45`, `500,140` pts, `ret=+883.00`, `1L=299 / 2L=43 / 3L=4 / 4L=0` (`107.0s`, `9.3 pcs/s`)
 - **Lecturas clave:**
-  1. **`HL-Gauss` estabilizó por completo el entrenamiento:** `gn` se mantuvo en **`0.49–4.82`** (vs `23.80` en Exp. 20) y `vl` acotado en `1.04–2.59` aun con `max_ret = 111.1`, duplicando el retorno de entrenamiento frente a Exp. 20 con `1/3` menos piezas y al doble de gravedad (`level=18`).
+  1. **`HL-Gauss` estabilizó por completo el entrenamiento:** `gn` se mantuvo en **`0.49–4.82`** (vs `23.80` en Exp. 20; con `max_ret ≈ +86`, `max_grad_norm=1.0` recortaba el paso a `~4%` en Exp. 20 frente a `~31%` aquí) y `vl` acotado en `1.04–2.59` aun con `max_ret = 111.1`, duplicando el retorno de entrenamiento frente a Exp. 20 con `1/3` menos piezas y al doble de gravedad (`level=18`).
   2. **`2-ply` se volvió una máquina de *lineout* perfecta (`5/5` a `level 45` / `500k+` pts):** sobrevive la *killscreen* `level 29+` sin morir, pero sigue eligiendo puro *burn* (`4L=0`) mientras **`1-ply` (actor)** mete **`24` Tetrises en 15 eps** a velocidad `18`.
   3. **Próximo paso si queremos *score* / Tetrises en `2-ply`:** probar mezcla de `actor + critic` en las hojas de `2-ply` (o seguir entrenando `Exp 21` con `--resume` y/o mayor `line_weight` para Tetrises en `level 18–29`).
+
+## Cambios pre-Experimento 22 (métricas de eficiencia/stacking, `nes_score` y `HL-Gauss` desbloqueado)
+
+- **`rl/environments/placements.py`:**
+  - Agregado `reward_mode="nes_score"` en `compute_line_reward(..., level=...)`: usa el puntaje real de NES escalado por `1/1000` (`line_weight * _NES_LINE_SCORES[d_lines] * (level + 1) / 1000.0`). En `level=18`: `1L=+0.76`, `2L=+1.90`, `3L=+5.70`, `4L=+22.80`; en `level=29`: `4L=+36.00`.
+  - `TetrisPlacementEnv.step()` y `SimTetrisPlacementEnv.step()` pasan el nivel previo (`prev_level`) a `compute_line_reward()`, manteniendo consistencia 1:1 con `info["score"]`.
+- **`rl/agents/afterstate_ppo_agent.py`:**
+  - `_immediate_reward()`, `select_placement()` y `select_placement_2ply()` aceptan `current_level` para alinear `value_before` e `imm1`/`imm2` con `nes_score` (retrocompatible con checkpoints y modos previos).
+- **`train_afterstate_ppo.py`:**
+  - Nuevas métricas en `eval_episodes()` y JSONL: `avg_score`, `max_score`, `tetris_rate` (`4 * n4 / total_lines`), `pts_per_line`, `score_at_130` (`lvl 18→19`), `score_at_230` (`lvl 28→29`), `avg_well_depth` y `right_well_rate` (fracción de pasos con pozo principal en col 9 y profundidad `>= 2`).
+  - Agregado `--best-metric {score,reward,lines}` (default `score`) para seleccionar `best.pt` por eficiencia/puntaje en lugar de solo líneas *burneadas*, y `--two-ply-episodes` (default `5`) para evitar evaluaciones `2-ply` de 25+ min cuando las partidas llegan a `max_pieces=1000`.
+- **Verificación:** `ruff format`, `ruff check`, `ty check`, tests matemáticos de `nes_score` / `HL-Gauss` (`101` bins en `[-10, 600]`) y carga retroactiva de `Exp. 21 final.pt` (`3` eps `Sim`, 1-ply: `score=89,427`, `tr=7.8%`, `pts/L=1,302`, `well=1.72`, `R=2%`).
+
+## Experimento 22 — `AfterstatePPO` (`level=18`, `nes_score`, `HL-Gauss 101 bins [-10, 600]`, `best_metric=score`, `81,920` pcs, `mps`)
+
+**Fecha:** 2026-12-25
+**Logs:** `runs/Tetris-AfterstatePPO-resnet-nes_score-sim-lvl18-20261225T075700Z-{train,test,test-2ply}.jsonl`
+**Checkpoints:** `runs/Tetris-AfterstatePPO-resnet-nes_score-sim-lvl18-20261225T075700Z-{best,final}.pt`
+**Config:** `--sim --level 18 --reward-mode nes_score --line-weight 1.0 --critic-mode hl_gauss --hl-num-bins 101 --hl-v-min -10.0 --hl-v-max 600.0 --best-metric score --max-pieces 1000 --total-pieces 81920 --rollout-pieces 1024 --update-epochs 2 --minibatch-size 32 --lr 3e-4 --lr-end 3e-5 --lr-warmup-frac 0.05 --eval-every 10 --eval-episodes 15 --test-episodes 10 --two-ply-test --two-ply-episodes 5 --top-k 16 --device mps --seed 42` (`510,136` params, `80` updates).
+**Duración:** `57m40s` totales (`46.68m` train, `1,791` eps, `12,234` líneas en train estocástico, **`~29.6 pcs/s`**; `11.0m` test NES real).
+
+- **Curva de evaluación periódica greedy (`15` eps en `Sim`, `level=18` dinámico):**
+
+| `upd` | `pcs` | Train `lines` | `ent` | `vl` | `gn` | `v / max_ret` | Eval `score` (`max`) | `lines` (`max`) | `tr` | `pts/L` | `holes` | `well` (`R%`) | `1L/2L/3L/4L` |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `10` | `10,240` | `0.04` *(`u8`)* | `2.75` | `0.977` | `0.74` | `-2.90 / -2.3` | `4,661` (`10,640`) | `5.87` (`13`) | `0.0%` | `795` | `15.4` | `1.73` (`8%`) | `72/8/0/0` |
+| `20` | `20,480` | `0.18` *(`u16`)* | `2.50` | `0.991` | `1.04` | `-2.74 / -1.7` | `7,093` (`17,860`) | `9.07` (`23`) | `0.0%` | `782` | `10.4` | `1.23` (`9%`) | `120/8/0/0` |
+| `30` | `30,720` | `1.54` *(`u24`)* | `1.84` | `1.026` | `1.46` | `-2.30 / 0.6` | `13,680` (`21,660`) | `17.20` (`27`) | `0.0%` | `795` | `10.1` | `1.27` (`11%`) | `210/24/0/0` |
+| `40` | `40,960` | `11.06` | `1.10` | `1.191` | `2.13` | `1.72 / 9.1` | `28,171` (`68,400`) | `26.60` (`56`) | `4.0%` | `1,059` | `7.9` | `1.37` (`18%`) | `261/52/6/4` |
+| `50` | `51,200` | `14.78` *(`u48`)* | `0.83` | `1.253` | `2.02` | `3.61 / 10.2` | `32,857` (`90,060`) | `33.27` (`74`) | `1.6%` | `988` | `7.5` | `1.41` (`19%`) | `296/78/13/2` |
+| `60` | `61,440` | `19.20` *(`u56`)* | `0.76` | `1.369` | `2.42` | `6.32 / 32.6` | `38,355` (`54,340`) | `40.07` (`60`) | `1.3%` | `957` | `7.7` | `1.45` (`20%`) | `387/82/14/2` |
+| `70` | `71,680` | `22.54` *(`u64`)* | `0.77` | `1.495` | `2.35` | `7.20 / 37.3` | `41,395` (`72,580`) | `42.00` (`71`) | `1.3%` | `986` | `7.6` | `1.45` (`19%`) | `352/108/18/2` |
+| **`80`** | **`81,920`** | **`30.86`** | **`0.65`** | **`1.575`** | **`3.30`** | **`10.44 / 39.5`** | **`62,168` (`142,500`)** | **`58.27` (`116`)** | `2.7%` | `1,067` | `7.4` | **`1.56` (`23%`)** | `467/151/27/6` |
+
+- **Evaluación greedy en NES real (`level=18`, `frame_skip=1`, gravedad dinámica, `final.pt` == `best.pt`):**
+  - **1-ply (`10` eps):** **`score=72,027` (`max=222,545`)**, **`tr=8.1%`**, **`pts/L=1,326`**, `ret=+67.83`, `pcs=170.6`, `lines=54.30` (`max=136`), `holes=6.4` (`1st@2.7`), **`well=1.77` (`R=24%`)**, `1L=268, 2L=96, 3L=13, 4L=11`, `s@130=217,667` (`1/10`).
+  - **2-ply (`k=16`, `5` eps):** **`score=184,519` (`max=236,244`)**, **`tr=0.0%`**, **`pts/L=956`**, `ret=+181.46`, `pcs=516.4`, `lines=193.00` (`max=236`), `holes=7.8` (`1st@3.4`), `well=1.22` (`R=10%`), `1L=615, 2L=160, 3L=10, 4L=0`, `s@130=113,680` (`4/5`), `s@230=224,664` (`2/5`).
+- **Lecturas clave:**
+  1. **Pozo derecho emergente en 1-ply (`R: 8% → 24%`):** a diferencia de `Exp. 21` (`R=2%` en muestra `Sim`), el actor sí empezó a preferir pozo en columna 9 y sacó **`pts/L=1,326`** (`s@130=217,667` en 1-ply vs `113,680` en 2-ply).
+  2. **Hipótesis refutada sobre `hl_v_max` en `2-ply`:** `max_ret` llegó solo a `39.5` (lejos de `600`, cero saturación de `HL-Gauss`), pero **`2-ply` siguió sacando `4L=0` (`tr=0.0%`, `pts/L=956`)**. La causa no era el techo de `HL-Gauss`, sino que `2-ply` evalúa hojas solo con `V(s'')` (entrenado sobre rollouts estocásticos con `tr < 3%` donde apilar alto tiene mayor varianza/riesgo) + el `+0.76` inmediato de *burnear* en `imm1`/`imm2`.
+  3. **Escala de reward vs presupuesto:** al bajar la escala de líneas `~2.6×` (`4L: 60 → 22.8`, `1L: 2.0 → 0.76`) manteniendo `game_over=-5.0`, aprendió más lento que `Exp. 21` en `81.9k` pcs (`54.3` vs `78.1` líneas 1-ply; `193` vs `398` en 2-ply), aunque terminó en subida fuerte (`41k → 62k` en los últimos 10 updates).
+  4. **Siguiente palanca directa:** (a) en `2-ply`, incorporar el **actor** (o mezcla `actor + critic`) en la evaluación de hojas para no destruir los Tetrises que el actor ya aprende; (b) condicionar la red a `current_level` / `max_moves_per_drop` y reducir la recompensa de `1L` (o entrenar más largo con `--resume` + menor `ent_coef`) para empujar el `tetris_rate` por encima de `30–50%+`.
+
+### Plan trazable post-Exp. 22 (1 variable a la vez, eficiencia medida por tiempo de reloj)
+
+1. **Exp. 22b (~3 min, sin reentrenar):** Ablación de `2-ply` estilo Gumbel en la raíz (`logits1 + α · norm(Q_2ply)`) sobre checkpoints congelados de `Exp. 21` y `Exp. 22`. *(Descartado `2-ply` dentro del loop de train por costar `~5–8×` más tiempo de reloj).*
+2. **Fix de fidelidad del BFS a 30 Hz exactos:** modelar `gravity_frames` + `release_cooldown` de 1 bit (`1.5` mov/fila en `lvl 18`, `1.0` en `19–28`, `0.5` en `29+`) y verificar contra NES real.
+3. **Exp. 23 (~48 min, mismo presupuesto `82k` pcs que Exp. 21–22):** inputs observables `(level, 1 / gravity_frames)` + episodios mixtos (`70% lvl 18 max_lines=230` + `30% lvl 29 max_lines=150`) sobre el BFS exacto.
+4. **Exp. 24 (corrida larga `~2h`):** solo sobre la configuración ganadora por minuto de entrenamiento.
+
+## Experimento 22b — Ablación `2-ply` estilo Gumbel en la raíz (`z(Q_2ply) + pw · log π(a1)`, sin reentrenar)
+
+**Fecha:** 2026-12-25
+**Checkpoint:** `Exp. 22 final.pt` (`nes_score`, `101` bins `[-10, 600]`, congelado)
+**Config:** `SimTetrisPlacementEnv`, `level=18`, `3` eps (`seeds 1042..1044`), `max_pieces=350`, `top_k=16`, `mps` (`3m50s` total).
+
+| Modo | Tiempo | Score avg (`max`) | `tr` | `pts/L` | Líneas (`max`) | `pcs` | `holes` | `well` (`R%`) | `1L/2L/3L/4L` | `s@130` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| `1-ply` (actor) | `4.0s` | `31,287` (`57,380`) | `0.0%` | `902` | `34.7` (`64`) | `123.0` | `8.1` | `1.58` (`19%`) | `56/21/2/0` | — |
+| `2-ply pw=0.0` *(solo `V`)* | `67.7s` | `122,467` (`135,360`) | `1.0%` | `923` | **`132.7`** (`136`) | **`350.0`** | **`3.9`** | `1.18` (`7%`) | `233/73/5/1` | `120,333` `(3)` |
+| `2-ply pw=0.5` | `64.3s` | `129,453` (`152,380`) | `1.0%` | `1,004` | `129.0` (`129`) | `350.0` | `7.6` | `1.51` (`25%`) | `201/70/14/1` | — |
+| **`2-ply pw=1.0`** | `55.1s` | **`144,527` (`191,900`)** | **`7.5%`** | **`1,351`** | `107.0` (`130`) | `300.0` | `6.7` | **`1.63` (`29%`)** | **`148/52/15/6`** | **`191,900`** `(1)` |
+| `2-ply pw=2.0` | `32.7s` | `57,773` (`128,860`) | `0.0%` | `963` | `60.0` (`131`) | `182.3` | `8.2` | `1.62` (`26%`) | `93/33/7/0` | `128,060` `(1)` |
+
+- **Lecturas clave:**
+  1. **Hipótesis validada sin reentrenar:** el *prior* del actor en la raíz (`pw=1.0`) mostró una curva en U invertida clara: frente a `pw=0.0`, multiplicó `tr` **`7.5×`** (`1.0% → 7.5%`, `4L: 1 → 6`, `3L: 5 → 15`), subió **`pts/L` `+46%`** (`923 → 1,351`), **`R%` `4×`** (`7% → 29%`), **`s@130` `+59%`** (`120k → 192k`) y **`score` `+18%`** (`122k → 145k`).
+  2. Con `pw=2.0` domina el actor y pierde la red de seguridad de `V` (`pcs: 350 → 182`). El punto dulce está alrededor de **`pw=0.8–1.0`**.
+  3. **`2-ply` no resuelve por sí solo un actor todavía joven (`82k` pcs):** mejora claramente el *stacking* y el score, pero llevar `tr` a `40–70%+` requiere mejorar la red base y el objetivo de entrenamiento (`Exp. 23`).
+
+## Fix de fidelidad del BFS a 30 Hz exactos (pre-Experimento 23)
+
+- **Problema medido en NES real:** con `max_moves_per_drop = max(1, gravity_frames // 2)`, el test adversarial (colocación más lejana al centro en cada pieza) acertaba `15/15` en `lvl 18`/`19` pero caía a **`7/15` (`46.7%`) en `lvl 29`** (el BFS asumía `1.0` mov/fila en *killscreen* cuando el techo físico a 30 Hz es `0.5` mov/fila, y truncaba `lvl 18` de `1.5` a `1.0`).
+- **Solución implementada (`rl/environments/placements.py`, `rl/agents/afterstate_ppo_agent.py`, `train_afterstate_ppo.py`):**
+  - `enumerate_placements(..., gravity_frames=...)` reemplazó el contador entero por búsqueda con reloj de frames exacto (`heapq`, `start_t=1`, `nt = t + 2` por tap/rotación a 30 Hz, `nt_drop = max(row_end, t)` arrastrando el frame de *release* entre filas, margen de `1` frame en la fila de *lock*).
+  - `TetrisPlacementEnv`, `SimTetrisPlacementEnv` y `select_placement_2ply` propagan `gravity_frames` dinámicamente con el nivel real. En `TetrisPlacementEnv.step()`, los waypoints intermedios antes de un *tuck/spin* usan `_ACT_NOOP` (sin *soft-drop lock*) y un contador observable `frames_on_row` adelanta `eff_y = y + 1` justo antes del tick de gravedad para compensar el 1 frame de latencia de input del NES.
+- **Verificación en NES real (`frame_skip=1`):**
+  - Test adversarial extremo (1 seed): **`lvl 9`: `18/18` (`100%`), `lvl 18`: `25/25` (`100%`), `lvl 19`: `25/25` (`100%`), `lvl 29`: `24/24` (`100%`, vs `46.7%` previo)** — **`92/92` (`100.0%`)**.
+  - Batería ampliada multi-seed (`3` seeds × `3` estrategias: `random`, `farthest`, `most_wps`): **`lvl 9`: `246/246`, `lvl 18`: `222/222`, `lvl 19`: `216/216`, `lvl 29`: `195/195`** — **`879/879` (`100.00%`)**.
+  - Rollout de política real (`Exp. 22 final.pt`, `60` piezas): **`lvl 18`: `60/60` (`100.0%`)**, **`lvl 29`: `60/60` (`100.0%`)**.
+  - **Impacto retroactivo sobre Exp. 21–22:** antes de este fix, `Sim` y el BFS asumían `1.0` mov/fila en `lvl 29+` (el doble del techo real de `0.5` a 30 Hz, haciendo *killscreen* artificialmente fácil en `Exp. 21` `2-ply`) y truncaban `lvl 18` a `1.0` en vez de `1.5` (restringiendo *tucks* reales).
+  - Latencia del BFS: `1.055 ms/call` en `lvl 18` (`~3%` del tiempo de train `1-ply`).
+  - **Detalle de la depuración (sesión `13`):**
+    - Paso intermedio (`_ACT_DOWN` → `_ACT_NOOP` antes de *tucks*): subió `lvl 9`/`19` a `100%`, `lvl 18` de `23/25 → 24/25`, y dejó `lvl 29` en `19/23` (`82.6%`).
+    - Traza de 6 frames en `lvl 29` que destapó el *1-frame input latency* del NES: `f=1` envía `A` en `y=1`, recién se refleja en `f=3` (`y=3`); `LEFT` enviado en `f=3` se ejecuta en `y=4` y se bloquea en `(5, 4, 3)`. Adelantar con `frames_on_row` cerró el **`100.0%`**.
+    - Efecto asimétrico previo: en **`lvl 18`** el bug era *peor* que el NES real (truncaba `1.5 → 1.0` mov/fila, `-33%`); en **`lvl 29+`** lo hacía *artificialmente fácil* en `Sim` (`0.5 → 1.0`, `2×`).
+  - `ruff format`, `ruff check` y `ty check`: sin errores.
+
+## Perfilado negativo de `2-ply` (post-Exp. 22b, sesión `13`)
+
+Medido en `mps` con `top_k=16` (`~370` tableros hoja por pieza):
+
+| Optimización / componente | Medición | Conclusión |
+| --- | --- | --- |
+| Deduplicación (`b.tobytes()`) | `0.25 ms` (`370.1 → 370.0`) | **`0.0%` duplicados**: con 1-reroll, `p1 ≠ p2` el `98%` del tiempo |
+| `BFS` (`16` llamadas Python) | `9.96 ms` (`~17%`) | Por ley de Amdahl, bajarlo a `0 ms` solo gana `1.17×` |
+| `encode_boards` (`fp32`, MPS) | **`53.54 ms` (`~82%`)** | Cuello de botella real; `fp16` autocast empeora a **`58.12 ms`** |
+| `critic_head` (`×7` piezas) | `3.87 ms` (`~6%`) | Despreciable |
+| Batching `5×` / `10×` | `1.19×` / `1.24×` | MPS ya está `~85%` saturado con `370` tableros |
+| `fp8` | — | Apple Silicon no tiene hardware/kernels `Conv2d` `fp8` en PyTorch `mps` |
+
+## Experimento 23 — `AfterstatePPO` (`level-features`, episodios mixtos `lvl 18` + `lvl 29`, BFS 30 Hz exacto, `81,920` pcs, `mps`)
+
+**Fecha:** 2026-12-25
+**Logs:** `runs/Tetris-AfterstatePPO-resnet-nes_score-lvlfeat-mixks-sim-lvl18-20261225T162303Z-{train,test,test-2ply}.jsonl`
+**Checkpoints:** `runs/Tetris-AfterstatePPO-resnet-nes_score-lvlfeat-mixks-sim-lvl18-20261225T162303Z-{best,final}.pt`
+**Config:** mismo presupuesto de `81,920` pcs que `Exp. 22` (`80 × 1024`), `reward_mode=nes_score`, `HL-Gauss(101 bins, [-10, 600])`, `best_metric=score`, BFS 30 Hz exacto, `--level-features` (`min(level, 29)/29.0` y `1.0/gravity_frames(level)`, `+512` params → `510,648` totales), episodios mixtos (**`70%` `lvl 18` con `max_lines=230` + `30%` `lvl 29` con `max_lines=150`**), evaluación real en `lvl 18` (`10` eps 1-ply + `5` eps 2-ply `k=16, pw=1.0`) y `lvl 29` (`10` eps 1-ply).
+**Duración:** `1h1m2s` totales (`49.37m` train, `2,088` eps, `8,926` líneas en train estocástico, **`~28.0 pcs/s`**; `11.6m` test NES real).
+
+- **Curva de evaluación periódica greedy (`15` eps en `Sim`, `lvl 18`, BFS 30 Hz):**
+
+| `upd` | `pcs` | Train `lines` | `ent` | `vl` | `gn` | `v / max_ret` | Eval `score` (`max`) | `lines` (`max`) | `tr` | `pts/L` | `holes` | `well` (`R%`) | `1L/2L/3L/4L` |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `10` | `10,240` | `0.04` *(`u8`)* | `2.88` | `0.974` | `0.66` | `-2.95 / -2.5` | `8,816` (`15,960`) | `11.13` (`21`) | `0.0%` | `792` | `13.7` | `1.21` (`13%`) | `139/14/0/0` |
+| `20` | `20,480` | `0.22` *(`u16`)* | `2.56` | `0.992` | `1.07` | `-2.75 / -2.1` | `4,459` (`8,740`) | `5.33` (`11`) | `0.0%` | `836` | `12.1` | `1.42` (`25%`) | `63/7/1/0` |
+| `30` | `30,720` | `0.44` *(`u24`)* | `2.23` | `1.006` | `1.43` | `-2.58 / -0.9` | `11,349` (`20,140`) | `13.20` (`23`) | `0.0%` | `860` | `13.0` | `1.54` (`28%`) | `139/25/3/0` |
+| `40` | `40,960` | `4.70` | `1.24` | `1.119` | `1.89` | `-0.68 / 5.0` | `17,125` (`33,060`) | `19.33` (`36`) | `0.0%` | `886` | `9.7` | `1.27` (`18%`) | `173/51/5/0` |
+| `50` | `51,200` | `7.74` *(`u48`)* | `1.20` | `1.286` | `1.93` | `1.00 / 28.9` | `39,013` (`86,260`) | `40.93` (`97`) | `0.7%` | `953` | `9.6` | `1.43` (`25%`) | `360/98/18/1` |
+| `60` | `61,440` | `9.18` *(`u56`)* | `1.06` | `1.269` | `2.12` | `2.32 / 24.8` | `40,635` (`79,040`) | `38.40` (`64`) | `2.8%` | `1,058` | `9.3` | `1.45` (`28%`) | `327/91/17/4` |
+| `70` | `71,680` | `13.80` *(`u64`)* | `1.01` | `1.276` | `2.32` | `3.77 / 14.3` | `56,975` (`109,060`) | `61.07` (`124`) | `0.9%` | `933` | `8.9` | `1.40` (`25%`) | `537/160/17/2` |
+| **`80`** | **`81,920`** | **`15.18`** | **`1.10`** | **`1.348`** | **`2.52`** | **`5.05 / 16.7`** | **`84,989` (`223,700`)** | **`83.33` (`212`)** | `1.6%` | `1,020` | `8.8` | `1.44` (`27%`) | `739/190/37/5` |
+
+- **Evaluación greedy en NES real (`frame_skip=1`, BFS 30 Hz exacto, `final.pt` == `best.pt`):**
+  - **`lvl 18` 1-ply (`10` eps):** `score=65,080` (`max=184,527`), `tr=2.6%`, `pts/L=1,058`, `ret=+60.91`, `pcs=193.1`, `lines=61.50` (`max=136`), `holes=9.1` (`1st@3.6`), `well=1.39` (`R=24%`), `1L=349, 2L=101, 3L=16, 4L=4`, `s@130=179,265` (`1/10`).
+  - **`lvl 18` 2-ply (`k=16, pw=1.0`, `5` eps):** `score=164,137` (`max=200,312`), `tr=0.5%`, `pts/L=951`, `ret=+160.68`, `pcs=469.4`, `lines=172.60` (`max=192`), `holes=8.0` (`1st@3.0`), `well=1.20` (`R=16%`), `1L=542, 2L=136, 3L=15, 4L=1`, `s@130=123,088` (`5/5`).
+  - **`KS lvl 29` 1-ply (`10` eps, `0.5` mov/fila reales):** **`score=24,730` (`max=68,056`)**, **`lines=17.60` (`max=48`)**, `pcs=76.3`, `holes=5.4` (`1st@4.2`), `pts/L=1,405`, `well=1.58` (`R=28%`), `1L=120, 2L=22, 3L=4, 4L=0`.
+- **Lecturas clave:**
+  1. **Superó a `Exp. 22` en `Sim` (`84,989` vs `62,168`, `+37%` score; `83.3` vs `58.3` líneas) y aprendió `KS lvl 29` real (`max=48` líneas en 1-ply a `0.5` mov/fila)**, con solo `70%` de las piezas en `lvl 18` y `30%` (`~24k` pcs) en `lvl 29`.
+  2. **Por qué `tr` sigue bajo (`1.6–2.6%`):** en `82k` piezas mixtas, la entropía quedó alta (`ent=1.10` vs `0.65` en `Exp. 22`) y el agente nunca llegó a tocar el techo `max_lines=230` en train (`max=212` en eval), por lo que el presupuesto finito de líneas todavía no se activó para presionar contra *singles*.
+  3. **Siguiente paso:** continuar desde `Exp. 23` (`--resume`, corrida larga `~2h` con `ent_coef` menor) para cruzar el techo de `230` líneas y medir si el presupuesto finito empuja `tr` y `pts/L` hacia arriba.

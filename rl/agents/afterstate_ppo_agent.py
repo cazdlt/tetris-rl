@@ -18,10 +18,23 @@ from rl.environments.placements import (
     Placement,
     compute_line_reward,
     enumerate_placements,
+    gravity_frames_for_level,
 )
 
 from .afterstate_agent import _one_hot_pieces, _ResBlock
 from .vision import select_device, validate_checkpoint_config
+
+LEVEL_FEATURE_DIM = 2
+
+
+def _level_features_tensor(levels: np.ndarray, device: torch.device) -> torch.Tensor:
+    """Build observable `(N, 2)` level features: `(min(lvl, 29)/29, 1/gravity_frames)`."""
+    lvl_norm = np.minimum(levels, 29).astype(np.float32) / 29.0
+    inv_g = np.array(
+        [1.0 / gravity_frames_for_level(int(lv)) for lv in levels], dtype=np.float32
+    )
+    arr = np.stack([lvl_norm, inv_g], axis=1)
+    return torch.from_numpy(arr).to(device)
 
 
 def hl_gauss_targets(
@@ -45,6 +58,7 @@ class AfterstateActorCritic(nn.Module):
     def __init__(
         self,
         include_next_piece: bool = True,
+        include_level_features: bool = False,
         channels: int = 64,
         num_blocks: int = 4,
         critic_mode: str = "smooth_l1",
@@ -58,6 +72,7 @@ class AfterstateActorCritic(nn.Module):
                 f"Unknown critic_mode {critic_mode!r}. Valid: smooth_l1, hl_gauss"
             )
         self.include_next_piece = include_next_piece
+        self.include_level_features = include_level_features
         self.channels = channels
         self.num_blocks = num_blocks
         self.critic_mode = critic_mode
@@ -83,6 +98,7 @@ class AfterstateActorCritic(nn.Module):
             + 8 * BOARD_COLS
             + 2 * BOARD_ROWS * BOARD_COLS
             + (NUM_PIECE_TYPES if include_next_piece else 0)
+            + (LEVEL_FEATURE_DIM if include_level_features else 0)
         )
         critic_dim = hl_num_bins if critic_mode == "hl_gauss" else 1
         actor_out = nn.Linear(128, 1)
@@ -132,20 +148,35 @@ class AfterstateActorCritic(nn.Module):
         spatial_feat = self.spatial_proj(x).flatten(start_dim=1)
         return torch.cat([g_mean, g_max, row_feat, col_feat, spatial_feat], dim=1)
 
-    def _concat_next(
-        self, features: torch.Tensor, next_pieces: torch.Tensor | None
+    def _concat_context(
+        self,
+        features: torch.Tensor,
+        next_pieces: torch.Tensor | None,
+        level_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if not self.include_next_piece:
-            return features
-        if next_pieces is None:
-            raise ValueError("next_pieces is required when include_next_piece=True")
-        return torch.cat([features, next_pieces], dim=1)
+        parts = [features]
+        if self.include_next_piece:
+            if next_pieces is None:
+                raise ValueError("next_pieces is required when include_next_piece=True")
+            parts.append(next_pieces)
+        if self.include_level_features:
+            if level_feats is None:
+                raise ValueError(
+                    "level_feats is required when include_level_features=True"
+                )
+            parts.append(level_feats)
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
 
     def actor_from_features(
-        self, features: torch.Tensor, next_pieces: torch.Tensor | None = None
+        self,
+        features: torch.Tensor,
+        next_pieces: torch.Tensor | None = None,
+        level_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return scalar placement logits from encoded board features."""
-        return self.actor_head(self._concat_next(features, next_pieces)).squeeze(-1)
+        return self.actor_head(
+            self._concat_context(features, next_pieces, level_feats)
+        ).squeeze(-1)
 
     def _critic_scalar(self, raw: torch.Tensor) -> torch.Tensor:
         if self.critic_mode == "hl_gauss":
@@ -155,17 +186,23 @@ class AfterstateActorCritic(nn.Module):
         return raw.squeeze(-1)
 
     def critic_from_features(
-        self, features: torch.Tensor, next_pieces: torch.Tensor | None = None
+        self,
+        features: torch.Tensor,
+        next_pieces: torch.Tensor | None = None,
+        level_feats: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return scalar afterstate value estimates from encoded board features."""
-        raw = self.critic_head(self._concat_next(features, next_pieces))
+        raw = self.critic_head(self._concat_context(features, next_pieces, level_feats))
         return self._critic_scalar(raw)
 
     def score_both_from_features(
-        self, features: torch.Tensor, next_pieces: torch.Tensor | None = None
+        self,
+        features: torch.Tensor,
+        next_pieces: torch.Tensor | None = None,
+        level_feats: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return `(logits, values)` in a single pass over shared head inputs."""
-        inp = self._concat_next(features, next_pieces)
+        inp = self._concat_context(features, next_pieces, level_feats)
         raw_v = self.critic_head(inp)
         return (
             self.actor_head(inp).squeeze(-1),
@@ -173,10 +210,13 @@ class AfterstateActorCritic(nn.Module):
         )
 
     def score_both_raw_from_features(
-        self, features: torch.Tensor, next_pieces: torch.Tensor | None = None
+        self,
+        features: torch.Tensor,
+        next_pieces: torch.Tensor | None = None,
+        level_feats: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return `(actor_logits, scalar_values, raw_critic_outputs)` in one pass."""
-        inp = self._concat_next(features, next_pieces)
+        inp = self._concat_context(features, next_pieces, level_feats)
         raw_v = self.critic_head(inp)
         return (
             self.actor_head(inp).squeeze(-1),
@@ -197,6 +237,7 @@ class RolloutStep:
     value_after: float  # V_old(chosen_afterstate, next_piece)
     reward: float
     done: bool
+    level: int = 0
 
 
 def compute_afterstate_gae(
@@ -266,6 +307,7 @@ class AfterstatePPOAgent:
         hl_v_min: float = -10.0,
         hl_v_max: float = 300.0,
         include_next_piece: bool = True,
+        include_level_features: bool = False,
         line_weight: float = 2.0,
         reward_mode: str = "nes",
         survival_bonus: float = 0.01,
@@ -286,6 +328,7 @@ class AfterstatePPOAgent:
         self.update_epochs = update_epochs
         self.minibatch_size = minibatch_size
         self.include_next_piece = include_next_piece
+        self.include_level_features = include_level_features
         self.line_weight = line_weight
         self.reward_mode = reward_mode
         self.survival_bonus = survival_bonus
@@ -293,6 +336,7 @@ class AfterstatePPOAgent:
         self.device = select_device(device)
         self.net = AfterstateActorCritic(
             include_next_piece=include_next_piece,
+            include_level_features=include_level_features,
             channels=channels,
             num_blocks=num_blocks,
             critic_mode=critic_mode,
@@ -306,15 +350,16 @@ class AfterstatePPOAgent:
         self.num_updates = 0
         self.last_stats: dict[str, float] = {}
 
-    def _immediate_reward(self, placement: Placement) -> float:
+    def _immediate_reward(self, placement: Placement, level: int = 0) -> float:
         return self.survival_bonus + compute_line_reward(
             placement.lines_cleared,
             line_weight=self.line_weight,
             reward_mode=self.reward_mode,
+            level=level,
         )
 
     def _score_candidates(
-        self, boards: np.ndarray, next_piece_type: int
+        self, boards: np.ndarray, next_piece_type: int, current_level: int = 0
     ) -> tuple[np.ndarray, np.ndarray]:
         with torch.no_grad():
             b_t = torch.from_numpy(boards[:, None, :, :]).to(
@@ -328,11 +373,18 @@ class AfterstatePPOAgent:
                 if self.include_next_piece
                 else None
             )
-            logits, values = self.net.score_both_from_features(feats, n_t)
+            lvl_t = (
+                _level_features_tensor(
+                    np.full(len(boards), current_level, dtype=np.int64), self.device
+                )
+                if self.include_level_features
+                else None
+            )
+            logits, values = self.net.score_both_from_features(feats, n_t, lvl_t)
             return logits.cpu().numpy(), values.cpu().numpy()
 
     def _score_expected_next_values(
-        self, boards: np.ndarray, prev_piece_type: int
+        self, boards: np.ndarray, prev_piece_type: int, current_level: int = 0
     ) -> np.ndarray:
         """Expect critic `V(s'', next)` over NES 1-reroll 3rd-piece probabilities."""
         n_boards = len(boards)
@@ -341,16 +393,26 @@ class AfterstatePPOAgent:
                 self.device, dtype=torch.float32
             )
             feats = self.net.encode_boards(b_t)
+            lvl_t_1 = (
+                _level_features_tensor(
+                    np.full(n_boards, current_level, dtype=np.int64), self.device
+                )
+                if self.include_level_features
+                else None
+            )
             if not self.include_next_piece:
-                return self.net.critic_from_features(feats, None).cpu().numpy()
+                return self.net.critic_from_features(feats, None, lvl_t_1).cpu().numpy()
             feats_7 = feats.repeat(NUM_PIECE_TYPES, 1)
+            lvl_t_7 = (
+                lvl_t_1.repeat(NUM_PIECE_TYPES, 1) if lvl_t_1 is not None else None
+            )
             piece_ids = torch.arange(
                 NUM_PIECE_TYPES, device=self.device, dtype=torch.int64
             ).repeat_interleave(n_boards)
             piece_oh = torch.nn.functional.one_hot(
                 piece_ids, num_classes=NUM_PIECE_TYPES
             ).to(torch.float32)
-            vals = self.net.critic_from_features(feats_7, piece_oh).view(
+            vals = self.net.critic_from_features(feats_7, piece_oh, lvl_t_7).view(
                 NUM_PIECE_TYPES, n_boards
             )
             weights = torch.full(
@@ -368,15 +430,19 @@ class AfterstatePPOAgent:
         next_piece_type: int,
         *,
         greedy: bool = False,
+        current_level: int = 0,
     ) -> tuple[Placement, int, float, float, float]:
         """Select a placement and return `(placement, idx, log_prob, value_before, value_after)`."""
         if not placements:
             raise ValueError("Cannot select from empty placements list.")
 
         boards = np.stack([p.board for p in placements], axis=0)
-        logits_np, values_np = self._score_candidates(boards, next_piece_type)
+        logits_np, values_np = self._score_candidates(
+            boards, next_piece_type, current_level=current_level
+        )
         imm_np = np.array(
-            [self._immediate_reward(p) for p in placements], dtype=np.float32
+            [self._immediate_reward(p, level=current_level) for p in placements],
+            dtype=np.float32,
         )
 
         # Shift for numerical stability.
@@ -408,18 +474,29 @@ class AfterstatePPOAgent:
         placements: list[Placement],
         next_piece_type: int,
         *,
-        max_moves_per_drop: int,
+        max_moves_per_drop: int = 1,
+        gravity_frames: int | None = None,
         top_k: int = 16,
         game_over_penalty: float = 5.0,
+        current_level: int = 0,
+        prior_weight: float = 0.0,
     ) -> Placement:
-        """2-ply lookahead ranking 1-ply candidates by actor logits and 2-ply leaves by critic V."""
+        """2-ply lookahead ranking 1-ply candidates by actor logits and 2-ply leaves by critic V.
+
+        When `prior_weight > 0`, combines standardized 2-ply Q-values with root actor
+        log-probabilities (`z(Q_2ply) + prior_weight * log_pi(a1)`), keeping comparison
+        strictly within the same root state (Gumbel AlphaZero / MuZero style).
+        """
         if not placements:
             raise ValueError("Cannot select from empty placements list.")
 
         boards1 = np.stack([p.board for p in placements], axis=0)
-        logits1, _ = self._score_candidates(boards1, next_piece_type)
+        logits1, _ = self._score_candidates(
+            boards1, next_piece_type, current_level=current_level
+        )
         imm1 = np.array(
-            [self._immediate_reward(p) for p in placements], dtype=np.float32
+            [self._immediate_reward(p, level=current_level) for p in placements],
+            dtype=np.float32,
         )
         k = min(top_k, len(placements))
         top_indices = np.argpartition(logits1, -k)[-k:]
@@ -436,32 +513,51 @@ class AfterstatePPOAgent:
                 next_ori,
                 spawn_x=5,
                 spawn_y=0,
-                max_moves_per_drop=max_moves_per_drop,
+                gravity_frames=gravity_frames,
+                max_moves_per_drop=None
+                if gravity_frames is not None
+                else max_moves_per_drop,
             )
             start = len(all_boards2)
             for p2 in p2_list:
                 all_boards2.append(p2.board)
-                all_imm2.append(self._immediate_reward(p2))
+                all_imm2.append(self._immediate_reward(p2, level=current_level))
             group_slices.append((int(idx), start, len(all_boards2)))
 
         if all_boards2:
             b2_arr = np.stack(all_boards2, axis=0)
-            v2 = self._score_expected_next_values(b2_arr, next_piece_type)
+            v2 = self._score_expected_next_values(
+                b2_arr, next_piece_type, current_level=current_level
+            )
             imm2_arr = np.array(all_imm2, dtype=np.float32)
             tot2 = imm2_arr + self.gamma * v2
         else:
             tot2 = np.empty(0, dtype=np.float32)
 
-        best_idx = int(top_indices[0])
-        best_score = -float("inf")
-        for idx, start, end in group_slices:
+        q_scores = np.empty(len(group_slices), dtype=np.float32)
+        cand_indices = np.empty(len(group_slices), dtype=np.int64)
+        for pos, (idx, start, end) in enumerate(group_slices):
+            cand_indices[pos] = idx
             if start == end:
-                score = float(imm1[idx]) - self.gamma * game_over_penalty
+                q_scores[pos] = float(imm1[idx]) - self.gamma * game_over_penalty
             else:
-                score = float(imm1[idx]) + self.gamma * float(tot2[start:end].max())
-            if score > best_score:
-                best_score = score
-                best_idx = idx
+                q_scores[pos] = float(imm1[idx]) + self.gamma * float(
+                    tot2[start:end].max()
+                )
+
+        if prior_weight > 0.0 and len(q_scores) > 1:
+            q_std = float(q_scores.std())
+            q_norm = (
+                (q_scores - float(q_scores.mean())) / (q_std + 1e-8)
+                if q_std > 1e-6
+                else np.zeros_like(q_scores)
+            )
+            shifted = logits1 - logits1.max()
+            log_pi1 = shifted - np.log(np.exp(shifted).sum())
+            combined = q_norm + prior_weight * log_pi1[cand_indices]
+            best_idx = int(cand_indices[int(np.argmax(combined))])
+        else:
+            best_idx = int(cand_indices[int(np.argmax(q_scores))])
         return placements[best_idx]
 
     def update(
@@ -529,9 +625,27 @@ class AfterstatePPOAgent:
                     if self.include_next_piece
                     else None
                 )
+                lvl_t = (
+                    _level_features_tensor(
+                        np.concatenate(
+                            [
+                                np.full(
+                                    len(steps[int(i)].cand_boards),
+                                    steps[int(i)].level,
+                                    dtype=np.int64,
+                                )
+                                for i in mb_idx
+                            ],
+                            axis=0,
+                        ),
+                        self.device,
+                    )
+                    if self.include_level_features
+                    else None
+                )
                 feats = self.net.encode_boards(b_t)
                 logits_flat, vals_flat, raw_v_flat = (
-                    self.net.score_both_raw_from_features(feats, n_t)
+                    self.net.score_both_raw_from_features(feats, n_t, lvl_t)
                 )
 
                 # Compute per-step log_prob, entropy, and chosen-afterstate value.
@@ -640,6 +754,7 @@ class AfterstatePPOAgent:
             "channels": self.channels,
             "num_blocks": self.num_blocks,
             "include_next_piece": self.include_next_piece,
+            "include_level_features": self.include_level_features,
             "critic_mode": self.critic_mode,
         }
         if self.critic_mode == "hl_gauss":
@@ -660,14 +775,17 @@ class AfterstatePPOAgent:
     def load(self, path: str | Path, load_optimizer: bool = True) -> dict:
         payload = torch.load(Path(path), map_location=self.device, weights_only=False)
         saved_cfg = payload.get("config", {})
-        # Backward compatibility for Exp. 19-20 checkpoints written before critic_mode existed.
-        if "critic_mode" not in saved_cfg:
-            payload = {**payload, "config": {**saved_cfg, "critic_mode": "smooth_l1"}}
+        # Backward compatibility for Exp. 19-22 checkpoints.
+        patched_cfg = dict(saved_cfg)
+        patched_cfg.setdefault("critic_mode", "smooth_l1")
+        patched_cfg.setdefault("include_level_features", False)
+        payload = {**payload, "config": patched_cfg}
         expected: dict[str, object] = {
             "algo": "afterstate_ppo",
             "channels": self.channels,
             "num_blocks": self.num_blocks,
             "include_next_piece": self.include_next_piece,
+            "include_level_features": self.include_level_features,
             "critic_mode": self.critic_mode,
         }
         if self.critic_mode == "hl_gauss":
