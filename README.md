@@ -1,88 +1,94 @@
 # Tetris RL
 
-Proyecto personal de experimentación con Reinforcement Learning aplicado a videojuegos (empezando por entornos clásicos de OpenAI Gym hasta llegar a NES Tetris).
+Experimentos de Reinforcement Learning aplicados a **NES Tetris** (`gym-tetris` + `nes-py` + `PyTorch` en Apple Silicon `mps`), recorriendo desde control frame-a-frame con DQN/PPO hasta agentes de *afterstates* con búsqueda de colocaciones por BFS a 30 Hz exactos y `AfterstatePPO` (`KataGo ResNet` + crítico `HL-Gauss`).
 
-## Estado actual
+Toda la bitácora de corridas (Exp. 1–23), hipótesis, auditorías y notas técnicas está en [`EXPERIMENTS.md`](EXPERIMENTS.md) y [`NOTES.md`](NOTES.md).
 
-Reactivado en diciembre de 2026: migrado a **`gymnasium 1.4.0`**, **`nes-py 9.0.1`**, **`gym-tetris 4.0.0`**, **`numpy 2.5.5`** y **`uv` (`pyproject.toml` + `uv.lock`)** sobre Python 3.14 (wheels precompilados `arm64`, sin repos embebidos). `Tetris` verificado en vivo (`render_mode="human"`, nivel 18) con `RandomAgent`.
+## Resultados principales
 
-### Implementado
-- **Framework de experimentos** (`rl/experiment.py`): `Experiment`, `EpisodeResults` y `ExperimentResults` con control de semillas, exploración decreciente `(1 - episode / total_episodes) ** 0.5`, entrenamiento, evaluación y gráficas (actualizado al API de 2 tuplas en `reset()` y 5 tuplas en `step()`).
-- **Agentes** (`rl/agents/`):
-  - `QAgent`: Q-learning tabular funcional (solo para espacios discretos).
-  - `RandomAgent`: agente aleatorio base.
-  - `DeepQAgent`: stub (elige acciones aleatorias y `update_policy` es `pass`).
-- **Entornos** (`rl/environments/`):
-  - `Tetris`: registra `TetrisA-v4` sobre `gym-tetris` + `nes-py` upstream.
-- **Verificación MPS**: `notebooks/pytorch.ipynb` confirma que PyTorch detecta GPU M1 (`mps:0`) en Python 3.9.12 (histórico; pendiente reinstalar PyTorch en el `.venv` 3.14).
+De `0` líneas en control puro frame-a-frame a **`398` líneas (`lvl 18`, 2-ply)** y **`max=48` líneas en killscreen (`lvl 29`, 1-ply)** evaluados en el emulador NES real (`frame_skip=1`):
 
-## Entorno y dependencias (`uv`)
+| Exp | Enfoque | Nivel | Evaluación en NES real (greedy) |
+| ---: | --- | :---: | --- |
+| 1–6 | `DQN` (`Nature` / `Dueling` / `IMPALA`, píxeles) | 9 / 18 | `0` líneas en test (explotaba *reward hacking* del pilar central) |
+| 11 | `PPO Nature` (`stack=4`, ROI, `survival_v3`, `tap_release`) | 9 | `14` líneas en train (`512k` pasos), `0` en test greedy |
+| 14 | `Afterstate CNN` (`20×10`, BFS con *tucks/spins*) | 9 | `2.2` líneas/ep (`max=4`, `1-ply`) |
+| 16 | `Afterstate ResNet-KataGo` (`--sim`, reward `nes`, Polyak) | 9 | `4.40` (`1-ply`) · **`10.90`** (`2-ply`, `max=21`) líneas/ep |
+| 19–20 | `AfterstatePPO ResNet` (`nes`, `123k` pcs) | 9 | `82.67` (`1-ply`) · **`196.07`** (`2-ply`, `15/15` trunc.) líneas/ep |
+| 21 | `AfterstatePPO ResNet` (`HL-Gauss 61`, `max_pieces=1000`) | 18 | `78.07` (`1-ply`) · **`398.0`** (`2-ply`, `5/5` llegan a `lvl 45`) líneas/ep |
+| 22 | `AfterstatePPO ResNet` (`nes_score`, `HL-Gauss 101`) | 18 | `72k` pts / `54.3` líneas (`1-ply`) · `185k` pts / `193.0` líneas (`2-ply`) |
+| 23 | `AfterstatePPO ResNet` (`level-features`, mix `lvl 18`+`29`, BFS 30 Hz exacto) | 18 / 29 | `lvl 18`: `65k` pts (`1-ply`) · `164k` pts / `172.6` líneas (`2-ply`)<br>`lvl 29` *killscreen*: `24.7k` pts / `17.6` líneas (`max=48`, `1-ply`) |
+
+### Por qué pasamos de píxeles a *afterstates*
+
+En control puro frame-a-frame (Exp. 3–6), la arquitectura con mejor retorno (`IMPALA`) no ganaba por jugar mejor Tetris, sino por presionar `NOOP`/`B` (`84–87%`) y apilar un pilar vertical central para evitar huecos y minimizar penalizaciones de tablero:
+
+![Comparación de tableros Exp 3-6 mostrando el pilar vertical de IMPALA frente al reparto horizontal de Dueling](assets/checkpoints_comparison.png)
+
+Reemplazar el espacio de acciones de `~60` decisiones/pieza por el conjunto exacto de colocaciones alcanzables (incluyendo *tucks* y *spins* bajo la física real del NES) redujo drásticamente la dificultad del crédito temporal y permitió entrenar con `SimTetrisPlacementEnv` (1:1 en NumPy) evaluando siempre en el NES real.
+
+## Arquitectura del repositorio
+
+```text
+├── main.py                    # CLI para DeepQAgent (DQN / Double DQN)
+├── train_ppo.py               # CLI para PPOAgent vectorizado (píxeles)
+├── train_afterstate.py        # CLI para AfterstateAgent (Q-learning de afterstates)
+├── train_afterstate_ppo.py    # CLI para AfterstatePPOAgent (actor-crítico sobre afterstates)
+├── rl/
+│   ├── experiment.py          # Runner de experimentos y guardado en runs/*.jsonl
+│   ├── environments/
+│   │   ├── tetris.py          # TetrisGymEnv (TetrisA-v4), FrameSkip/tap_release y rewards
+│   │   ├── placements.py      # BFS a 30 Hz exactos, TetrisPlacementEnv y SimTetrisPlacementEnv
+│   │   └── environment.py     # Interfaz base de entornos
+│   └── agents/
+│       ├── afterstate_ppo_agent.py  # AfterstatePPO + KataGo ResNet + HL-Gauss + 2-ply
+│       ├── afterstate_agent.py      # AfterstateAgent (CNN / ResNet + Polyak)
+│       ├── ppo_agent.py             # PPO sobre píxeles (Nature / IMPALA)
+│       ├── deep_q_agent.py          # DQN / Double DQN (Nature / Dueling / IMPALA)
+│       ├── vision.py                # Preprocesamiento ROI / NEXT / frame stacking
+│       └── q_agent.py, random.py    # Agentes base
+├── EXPERIMENTS.md             # Bitácora detallada de experimentos (Exp. 1–23)
+└── NOTES.md                   # Notas técnicas, arquitectura y gotchas
+```
+
+## Fidelidad con el NES real
+
+`rl/environments/placements.py` reproduce la física y los offsets de piezas de la RAM de NES Tetris:
+- Enumeración de colocaciones por BFS con reloj de frames exacto a **30 Hz** (`heapq`), propagando `gravity_frames` según el nivel real (incluye `0.5` mov/fila en *killscreen* `lvl 29+`).
+- Compensación de la latencia de input de 1 frame del NES (`frames_on_row`) para ejecutar *tucks* y *spins* sin caer en *soft-drop lock*.
+- Verificado en batería multi-seed contra el emulador NES real: **`879/879` (`100.00%`)** en niveles `9`, `18`, `19` y `29`.
+
+## Instalación y uso
+
+Requiere Python `3.13` o `3.14` y [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync
-uv run python ...
 ```
 
-`pyproject.toml` fija `requires-python = ">=3.13,<3.15"` e instala desde PyPI:
-- `gym-tetris>=4.0.0`, `nes-py>=9.0.1`, `gymnasium>=1.0.0`, `numpy>=2.0.0`, `matplotlib>=3.9.0`, `seaborn>=0.13.0`
+Las dependencias principales (`gym-tetris>=4.0.0`, `nes-py>=9.0.1`, `gymnasium>=1.0.0`, `torch>=2.0.0`, `numpy>=2.0.0`, `matplotlib`, `seaborn`) se instalan directo desde PyPI.
 
-## Lógica propia sobre `gym-tetris`
+### Ejemplos de ejecución
 
-Los repos embebidos `nes-py/` y `gym-tetris/` fueron eliminados tras confirmar que upstream ya es nativo para Gymnasium 1.x y NumPy 2.x.
+```bash
+# AfterstatePPO en simulador 1:1 con evaluación final en NES real (1-ply y 2-ply)
+uv run python train_afterstate_ppo.py --sim --level 18 --total-pieces 81920 --two-ply-test
 
-La lógica custom de selección de nivel se movió a `TetrisGymEnv` en `rl/environments/tetris.py`:
-- Parámetro `level` y escritura en RAM (`0x0047` y `0x0047 + 0x0020`).
-- Helpers `_game_mode`, `_sample_seed`, `_set_level`, `_set_seed` y `_JOYPAD_BUTTON_MAP`.
-- Overrides de `_skip_start_screen()` y `_did_reset()` para avanzar menús y aplicar nivel/semilla.
-- `copy_screen=True` por defecto, ya que `nes-py` reutiliza el mismo buffer `self.screen` entre `reset()` y `step()`.
+# Afterstate Q-learning (KataGo ResNet + Polyak)
+uv run python train_afterstate.py --sim --level 9 --episodes 1000 --two-ply-test
 
-## Problemas conocidos
+# PPO sobre píxeles (8 entornos en paralelo)
+uv run python train_ppo.py --num-envs 8 --reward-mode survival_v3 --tap-release
 
-- `rl/environments/tetris.py`: `TetrisGymEnv._get_reward()` calcula `reward`, pero retorna `420` fijo al final.
-- `main.py`: está configurado con `ENVIRONMENT = "cartpole"` usando `QAgent` (solo soporta espacios discretos) y el `print` dice `"training agent on frozen lake"`.
-- `tetris.py` (raíz): desactualizado; llama `Experiment(env, sum_rewards=False)`, firma que ya no coincide con `rl/experiment.py`.
-- `rl/environments/cartpole.py`: `solve_condition` verifica `result.last_reward == 20` (copiado de `Taxi`).
-- No hay tests unitarios todavía.
+# Deep Q-Network sobre píxeles
+uv run python main.py --arch dueling --reward-mode survival_v3 --num-envs 1
+```
 
-## Notas de Obsidian
-
-En el vault (`/Users/andreszamora/Documents/obsidian/`) había anotaciones de octubre de 2025:
-- `personal/tech/Pufferlib - Tetris RL.md` (estado: investigación inicial) y `mercadolibre/diario/2025/10/2025-10-26.md`: explorar **[PufferLib](https://puffer.ai/)** como librería moderna de RL para entrenar un agente de Tetris (proyecto personal, no relacionado con MELI).
-
-## Próximos pasos sugeridos
-
-1. Arreglar `return reward` en `TetrisGymEnv._get_reward()` y actualizar `tetris.py`.
-2. Decidir si implementar `DeepQAgent` en PyTorch sobre `gym-tetris` (agregando `torch` a `pyproject.toml`) o evaluar **PufferLib**.
+Los logs (`*.jsonl`) y checkpoints (`*.pt`) se guardan en `runs/` (ignorado en `.gitignore`).
 
 ## Referencias
 
-OpenAI Gym:
-https://www.gymlibrary.ml
-
-Gym Tetris:
-https://github.com/Kautenja/gym-tetris
-
-NES Tetris RAM Map:
-https://datacrystal.romhacking.net/wiki/Tetris_(NES):RAM_map
-
-Q Learning:
-https://towardsdatascience.com/reinforcement-learning-with-openai-d445c2c687d2
-
-Deep Q:
-https://www.youtube.com/watch?v=wrBUkpiRvCA&list=PLZbbT5o_s2xoWNVdDudn51XM8lOuZ_Njv&index=11
-https://github.com/mswang12/minDQN/blob/main/minDQN.py
-
-Métricas RL:
-https://neptune.ai/blog/reinforcement-learning-agents-training-debug
-
-Tetris AI:
-https://github.com/nuno-faria/tetris-ai
-https://www.youtube.com/watch?v=os4DcbpL0Nc
-
-Cartpole Pytorch:
-https://pytorch.org/tutorials/intermediate/reinforcement_q_learning.html
-https://towardsdatascience.com/deep-q-learning-for-the-cartpole-44d761085c2f
-
-Pytorch M1:
-https://pytorch.org/blog/introducing-accelerated-pytorch-training-on-mac/
-https://pytorch.org/docs/master/notes/mps.html
+- [gym-tetris](https://github.com/Kautenja/gym-tetris)
+- [NES Tetris RAM Map](https://datacrystal.romhacking.net/wiki/Tetris_(NES):RAM_map)
+- [PyTorch MPS backend](https://pytorch.org/docs/stable/notes/mps.html)
+- [PufferLib](https://puffer.ai/)
