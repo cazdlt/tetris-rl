@@ -1075,3 +1075,95 @@ Medido en `mps` con `top_k=16` (`~370` tableros hoja por pieza):
   - Test NES real headless en Linux: `11.66s` (`score=3,327`, `4` líneas).
   - Impacto proyectado: `Exp. 23` completo (`81,920` pcs) baja de **`49 min` → `~16 min`** (`~0.73 CU`); una corrida de `~2h` local baja a **`~40 min`** (`~1.8 CU`).
 - **Runner formalizado (`run_colab.py`):** sin tocar `rl/` ni los `train_*.py`; soporta `--gpu` (`T4`/`L4`/`G4`/`A100`/`H100`), `--batch` + `--continue-on-error`, subida única de `--resume`, descarga incremental de `runs/*.jsonl` y `runs/*.pt` por corrida, log persistido en `runs/colab-<session>-<timestamp>.log`, snapshot de hardware/entorno, tiempos por fase y apagado verificado con reintentos + manejo de `SIGINT`/`SIGTERM`.
+
+## Experimento 24-perf — Micro-benchmark Fases 0–2 en Colab L4 (vectorización, `bf16`/`compile` y rollout multi-env)
+
+**Fecha:** 2026-12-25
+**Logs y resultados:** `runs/perf/bench-20261225T204955Z.jsonl` (`38` configuraciones), `runs/perf/colab-tetris-colab-20261225T204919Z.log`
+**Hardware / software remoto:** `NVIDIA L4` (`23,034 MiB`, driver `580.82.07`), `12` vCPUs, `52 GiB` RAM, `Python 3.13.18`, `torch 2.16.0+cu132` (`cuda=True`).
+**Duración y costo:** `46.5 min` de barrido completo (`~2.27 CU` a **`2.73 CU/hr`**, saldo final `597.08 CU`, VM verificada detenida con `Active assignments: 0`).
+**Config común del benchmark:** `bench_afterstate.py --suite all --device cuda`, `level=18`, `critic_mode=hl_gauss`, `reward_mode=nes_score`, `include_level_features=True`, `warmup_updates=1`, `measure_updates=3`, `two_ply_pieces=32`.
+
+### Cambios de código incluidos (Olas 1 y 2)
+- **`rl/agents/runtime.py`:** `RuntimeConfig`, `resolve_runtime_config(..., fast_cuda=...)`, `apply_backend_flags`, `autocast_context`, `format_board_tensor`, `prepare_module` (retorna `(raw_module, run_module)` para preservar `_raw_net` sin prefijos `_orig_mod.`) y `make_adam`; desactiva automáticamente flags CUDA en `mps`/`cpu`.
+- **`rl/agents/afterstate_ppo_agent.py`:**
+  - `update()` vectorizado con **GAE multitrayectoria** (`list[RolloutStep] | list[list[RolloutStep]]`), carga única de tableros `uint8` al dispositivo por update, `Conv2d` empaquetado (sin padding antes del backbone), *scatter* a `(MB, K_max)` con entropía enmascarada sin `NaN` y matemática de pérdida/`HL-Gauss` en `float32`. Paridad `fp32` verificada en CPU vs loop original (`atol=1e-5`: `smooth_l1` `stat_diff=1.79e-7`, `hl_gauss` `stat_diff=2.68e-7`).
+  - `select_placements_batch(...)` en un solo forward GPU con LUT de recompensas inmediatas y `cand_boards` opcional en `select_placement(...)` (evita doble `np.stack`). Checkpoints 100% retrocompatibles con `Exp. 19–23`.
+- **`train_afterstate_ppo.py`:** flags `--num-envs`, `--env-backend {inproc,mp}`, `--amp`, `--tf32`, `--channels-last`, `--compile`, `--fused-adam`, `--fast-cuda`; rollout multi-env (`inproc` y `mp` con `spawn` conservando `last_placements` en cada worker y transfiriendo solo arrays `uint8` compactos) y `eval_episodes` `1-ply` batcheado en `Sim`.
+- **`bench_afterstate.py`:** micro-benchmark unificado Fases 0–2 con warmup descartado, sincronización CUDA/MPS, streaming por fila + escritura incremental JSONL en `runs/`.
+- **`run_colab.py`:** provisión vía Colab Public API (`POST colaboratory.googleapis.com/v1beta/runtimes` con `--quota-project`, asignación de L4 en `<8s` frente a los HTTP 503 de `colab new`), listado de artefactos por REST (`colab ls`) y combinación de `setup + snapshot` para evitar timeouts de WebSocket.
+
+### Fase 0 — Baseline `fp32` (`N=1`, `rollout=1,024`, `mb=32`, `c=64, b=4`)
+
+| Config | `bfs_ms/pc` | `rollout_pcs/s` | `update_ms/upd` | `total_pcs/s` | `eval_2ply_ms/pc` | `VRAM (MiB)` | `RSS (MiB)` | `pcs/CU` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `phase0_baseline_n1` | `1.187` | `229.2` | `7,320.8` | **`86.9`** | `30.88` | `993.6` | `2,059.8` | `114.5k` |
+
+### Fase 1 — Matriz de precisión y compilación en `update()` (`rollout=2,048` fijo, `rollout_pcs/s=228.8`, `bfs=1.206 ms/pc`)
+
+| Red / `mb` | Variante | `update_ms/upd` | Speedup `upd` | `total_pcs/s` | `VRAM (MiB)` | `RSS (MiB)` | `pcs/CU` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `c=64, b=4` (`mb=32`) | `fp32` | `14,461.7` | `1.00×` | `87.5` | `1,032.3` | `2,098.1` | `115.3k` |
+| `c=64, b=4` (`mb=32`) | `+ fused_adam` | `14,412.8` | `1.00×` | `87.7` | `998.7` | `2,104.6` | `115.6k` |
+| `c=64, b=4` (`mb=32`) | `+ tf32` | `14,393.5` | `1.00×` | `87.7` | `1,027.1` | `2,117.8` | `115.7k` |
+| `c=64, b=4` (`mb=32`) | `+ bf16` | `11,582.1` | `1.25×` | `99.7` | `1,183.1` | `2,471.1` | `131.5k` |
+| `c=64, b=4` (`mb=32`) | `+ channels_last` | `10,665.0` | `1.36×` | `104.4` | `1,277.5` | `2,602.8` | `137.7k` |
+| `c=64, b=4` (`mb=32`) | **`+ compile(default)`** | **`6,307.0`** | **`2.29×`** | **`134.2`** | **`576.9`** | `2,796.5` | **`177.0k`** |
+| `c=64, b=4` (`mb=32`) | `+ compile(max-autotune*)` | `6,199.6` | `2.33×` | `135.2` | `557.7` | `3,062.0` | `178.3k` |
+| `c=64, b=4` (`mb=64`) | `fp32` | `14,702.3` | `0.98×` | `86.6` | `1,931.8` | `3,106.6` | `114.2k` |
+| `c=64, b=4` (`mb=64`) | `bf16 + channels_last` | `11,502.0` | `1.26×` | `100.1` | `2,204.1` | `3,183.5` | `132.0k` |
+| `c=64, b=4` (`mb=64`) | `+ compile(default)` | `6,427.8` | `2.25×` | `133.2` | `1,057.6` | `3,200.8` | `175.6k` |
+| `c=64, b=4` (`mb=128`) | `fp32` | `14,593.5` | `0.99×` | `87.0` | `3,474.9` | `3,214.0` | `114.7k` |
+| `c=64, b=4` (`mb=128`) | `bf16 + channels_last` | `11,284.7` | `1.28×` | `101.2` | `4,125.3` | `3,216.9` | `133.5k` |
+| `c=64, b=4` (`mb=128`) | `+ compile(default)` | `6,294.2` | `2.30×` | `134.3` | `1,959.8` | `3,216.9` | `177.2k` |
+| `c=128, b=6` (`mb=64`) | `fp32` | `45,169.4` | `1.00×` | `37.8` | `5,310.3` | `3,226.1` | `49.9k` |
+| `c=128, b=6` (`mb=64`) | `tf32 + fused_adam` | `45,120.7` | `1.00×` | `37.9` | `5,216.8` | `3,226.1` | `50.0k` |
+| `c=128, b=6` (`mb=64`) | `+ bf16` | `40,199.9` | `1.12×` | `41.7` | `6,046.5` | `3,231.9` | `54.9k` |
+| `c=128, b=6` (`mb=64`) | `+ channels_last` | `34,905.3` | `1.29×` | `46.7` | `6,320.5` | `3,244.1` | `61.6k` |
+| `c=128, b=6` (`mb=64`) | **`+ compile(default)`** | **`21,859.5`** | **`2.07×`** | **`66.5`** | **`2,825.5`** | `3,392.3` | **`87.7k`** |
+
+*\*`max-autotune-no-cudagraphs`. También se midieron `fused_adam`/`tf32`/`bf16`/`max-autotune` para `mb=64` y `mb=128` con idéntica tendencia (ver JSONL completo).*
+
+### Fase 2 — Escalado multi-env (`c=64, b=4`, `rollout=2,048`, `mb=64`, `fast_cuda=True` → `bf16 + tf32 + fused_adam`, `channels_last=False`, `compile=none`)
+
+| Config | `N` | Backend | `bfs_ms/pc`* | `rollout_pcs/s` | `update_ms/upd` | `total_pcs/s` | `VRAM (MiB)` | `RSS (MiB)` | `pcs/CU` |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `phase2_inproc_n1` | `1` | `inproc` | `1.284` | `177.6` | `13,163.5` | `82.9` | `2,197.9` | `3,392.3` | `109.4k` |
+| `phase2_inproc_n4` | `4` | `inproc` | `1.202` | `390.7` | `13,172.9` | `111.2` | `2,204.4` | `3,392.3` | `146.7k` |
+| `phase2_inproc_n8` | `8` | `inproc` | `1.206` | `477.0` | `13,260.5` | `116.7` | `2,265.2` | `3,392.3` | `153.9k` |
+| `phase2_inproc_n16` | `16` | `inproc` | `1.215` | `523.1` | `13,151.5` | `120.0` | `2,208.6` | `3,392.3` | `158.2k` |
+| `phase2_inproc_n32` | `32` | `inproc` | `1.267` | `477.4` | `13,402.1` | `115.8` | `2,244.0` | `3,392.3` | `152.7k` |
+| `phase2_mp_n1` | `1` | `mp` | `1.250` | `170.0` | `13,217.4` | `81.1` | `2,215.3` | `3,392.3` | `106.9k` |
+| `phase2_mp_n4` | `4` | `mp` | `1.329` | `470.4` | `13,172.5` | `116.8` | `2,242.7` | `3,392.3` | `154.1k` |
+| `phase2_mp_n8` | `8` | `mp` | `1.778` | `672.5` | `13,198.7` | `126.1` | `2,147.2` | `3,392.3` | `166.3k` |
+| **`phase2_mp_n16`** | **`16`** | **`mp`** | `2.198` | **`883.3`** | `13,322.9` | **`130.9`** | `2,300.8` | `3,392.3` | **`172.7k`** |
+| `phase2_mp_n32` | `32` | `mp` | `2.834` | `838.6` | `13,701.7` | `126.9` | `2,348.4` | `3,392.3` | `167.3k` |
+| `phase2_eval1ply_batch15` | `15` | `inproc_eval` | `0.000` | **`524.5`** | `0.0` | **`524.5`** | `2,348.4` | `3,392.3` | `691.6k` |
+
+*\*En `mp`, `bfs_ms/pc` suma el tiempo CPU acumulado de todos los workers paralelos (no tiempo de pared); en `inproc`, `bfs_ms/pc ≈ 1.21 ms` sí corresponde a tiempo de pared secuencial (`63.6%` del rollout en `inproc N=16`).*
+
+### Lecturas clave, hallazgos negativos y decisiones
+1. **Ganancia real dominante (`2.29×` en `update()` + `5.0×` en rollout):**
+   - En `update()`, la combinación **`bf16 + channels_last + torch.compile(default)`** bajó `update_ms` de `14,462 ms → 6,307 ms` (`2.29×` en `c=64, b=4`; `2.07×` en `c=128, b=6`) y además **redujo VRAM a casi la mitad** (`1,032 → 577 MiB` en `mb=32`; `5,310 → 2,825 MiB` en `c=128, b=6`) gracias a la fusión de activaciones de Inductor.
+   - En rollout, `mp N=16` escaló de `177.6 → 883.3 pcs/s` (`~5.0×` vs `N=1`), y la evaluación `1-ply` batcheada (`15` eps en paralelo) alcanzó **`524.5 pcs/s`**.
+2. **Throughput combinado proyectado (`mp N=16` + `bf16 + channels_last + compile(default)` a `mb=32`, `rollout=2,048`):**
+   - Fase 2 corrió con `compile=none` y `channels_last=False` (`update = 13.32 s`), por lo que todavía no midió la suma directa de ambos frentes.
+   - Combinando `rollout = 2,048 / 883.33 = 2.32 s` (`26.9%`) + `update = 6.31 s` (`73.1%`) = `8.63 s` por cada `2,048` piezas → **`~237.4 pcs/s`** (**`~313.1k pcs/CU`**), equivalente a **`~2.82×`** sobre el baseline L4 de `Exp. 23` (`84.1 pcs/s`) y **`~8.48×`** sobre la M1 local (`28.0 pcs/s`).
+   - Costo proyectado para **`1M` piezas:** **`~1.17 h` / `~3.19 CU`** en L4.
+3. **Hallazgos negativos explícitos (lo que NO ayudó o regresionó):**
+   - `fused_adam` y `tf32` solos en `fp32`: cambio **`<0.5%`** (`14,462 → 14,394 ms`).
+   - `compile(max-autotune-no-cudagraphs)` vs `compile(default)`: ganancia marginal **`<2%`** (`6,307 → 6,200 ms`) con mayor costo de compilación; Inductor advierte `Not enough SMs to use max_autotune_gemm mode` en L4.
+   - Subir `minibatch_size` a `64` o `128` en `c=64, b=4`: **cero speedup** sobre `mb=32` (`6,307` vs `6,428` / `6,294 ms`) mientras **triplica VRAM** (`577 → 1,960 MiB`), porque `mb=32` (`~960` tableros) ya satura el compute de la L4. Conviene mantener `mb=32` (preserva además la dinámica PPO exacta de `Exp. 22–24`).
+   - `N=32` regresiona frente a `N=16` tanto en `inproc` (`523 → 477 roll/s`) como en `mp` (`883 → 839 roll/s`) por sobre-suscripción de las `12` vCPUs y overhead IPC.
+4. **Decisión sobre Ola 4 (`bfs-native` en Rust/C): DIFERIDA para `1-ply` en L4.**
+   - Con `mp N=16`, el rollout completo ya es solo **`2.32 s` (`26.9%`)** frente a **`6.31 s` (`73.1%`)** del `update()` compilado. Eliminar por completo el BFS solo aceleraría el total en `~1.15–1.20×`.
+   - `bfs-native` solo se justifica si pasamos a **`2-ply` dentro del entrenamiento** o a GPUs mucho más rápidas (`A100`/`H100`) donde `update()` deje de dominar.
+5. **Próximo paso (Fase 4):** correr un *sanity check* de aprendizaje (`8k–16k` piezas) en `train_afterstate_ppo.py` combinando `--num-envs 16 --env-backend mp --fast-cuda --channels-last --compile default --minibatch-size 32 --rollout-pieces 2048` para confirmar el `~237 pcs/s` real y verificar estabilidad (`kl`, `ent`, `gn`, `v_loss`, `eval score`) antes de lanzar una corrida larga (`500k–1M` pcs).
+
+### Sanity check Fase 4 (`Exp24-sanity-fast-cuda`, validación end-to-end en L4)
+
+- **Comando:** `train_afterstate_ppo.py --level 18 --sim --level-features --reward-mode nes_score --critic-mode hl_gauss --num-envs 16 --env-backend mp --fast-cuda --rollout-pieces 2048 --minibatch-size 32 --total-pieces 16384 --eval-every 4 --eval-episodes 15 --test-episodes 5 --name Exp24-sanity-fast-cuda --device cuda`
+- **Runtime resuelto:** `{'device': 'cuda', 'amp': 'bf16', 'tf32': True, 'fused_adam': True, 'channels_last': True, 'compile_mode': 'default'}` en `NVIDIA L4` (`us-west4`, `2.73 CU/hr`).
+- **Artefactos:** `runs/perf/Exp24-sanity-fast-cuda-20261225T214103Z-{train,test}.jsonl` y `-{best,final}.pt`.
+- **Throughput y costo real:** `4m 06s` totales (`0.16 CU` consumidas, VM confirmada detenida con `Active assignments: 0`). Train `125.5 s` (`upd 1` = `65.2 s` incluyendo compilación inicial de `torch.compile`; `upd 2–8` = `14,336` pcs en `60.3 s` incluyendo `2 × 15`-ep evals = **`237.7 pcs/s` sostenidos**, **`~313k pcs/CU`**, coincidiendo al `0.1%` con la proyección de `237.4 pcs/s`).
+- **Estabilidad PPO y checkpoints:** sin divergencias bajo `bf16` + `compile`: `kl` en `0.0037–0.0176`, `ent` `3.05 → 2.64`, `vl` `1.130 → 1.063`, `gn` `0.38–2.37`. Eval `Sim` (`15` eps): `upd 4` `score=6,055` (`max=9,880`), `upd 8` `score=5,523` (`max=17,860`, `max_lines=23`). Test en NES real (`5` eps): `best.pt` `score=4,431` (`5.40` líneas), `final.pt` `score=4,191` (`5.00` líneas). Guardado y recarga de `best.pt`/`final.pt` vía `_raw_net` verificados sin errores.

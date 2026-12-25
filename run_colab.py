@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import json
+import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -22,6 +23,8 @@ REMOTE_DIR = "/content/tetris"
 REMOTE_RUNS_DIR = f"{REMOTE_DIR}/runs"
 REMOTE_ARCHIVE = "/content/tetris_repo.tar.gz"
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "runs"
+DEFAULT_QUOTA_PROJECT = "gen-lang-client-0881044613"
+COLAB_PUBLIC_API_BASE = "https://colaboratory.googleapis.com/v1beta"
 SUPPORTED_GPUS = ("T4", "L4", "G4", "A100", "H100")
 
 
@@ -143,31 +146,157 @@ def _ensure_cuda_device(command: list[str]) -> list[str]:
     return [*command, "--device", "cuda"]
 
 
-def _session_exists(session: str) -> bool:
-    """Return True if a Colab session with the exact given name is active."""
-    res = subprocess.run(
-        ["colab", "sessions"], capture_output=True, text=True, check=False
+def _resolve_colab_python() -> Path:
+    """Locate the Python interpreter installed alongside the `colab` CLI."""
+    colab_bin = shutil.which("colab")
+    if colab_bin is not None:
+        sibling = Path(colab_bin).resolve().parent / "python"
+        if sibling.is_file():
+            return sibling
+    fallback = Path.home() / ".local/share/uv/tools/google-colab-cli/bin/python"
+    if fallback.is_file():
+        return fallback
+    raise FileNotFoundError(
+        "Could not locate google-colab-cli Python interpreter next to `colab`."
     )
-    for line in res.stdout.splitlines():
-        tokens = [tok.strip("│|,:") for tok in line.split()]
-        if session in tokens:
-            return True
-    return False
 
 
-def _list_remote_runs(session: str, timeout: int) -> set[str]:
-    """Return the set of filenames currently in `/content/tetris/runs/`."""
-    code = f"""
-import json, pathlib
-p = pathlib.Path({REMOTE_RUNS_DIR!r})
-names = sorted(f.name for f in p.iterdir() if f.is_file()) if p.is_dir() else []
-print("__RUNS_JSON__" + json.dumps(names))
+def _create_session_public_api(
+    session: str,
+    gpu: str,
+    quota_project: str,
+    *,
+    timeout_s: int = 180,
+) -> None:
+    """Allocate a Colab GPU runtime via the Public API and register it locally."""
+    colab_python = _resolve_colab_python()
+    helper_code = f"""
+import json
+import time
+import uuid
+from datetime import datetime, timezone
+
+from colab_cli.common import SessionState, state
+
+session_name = {session!r}
+gpu = {gpu!r}
+quota_project = {quota_project!r}
+base_url = {COLAB_PUBLIC_API_BASE!r}
+timeout_s = {timeout_s!r}
+
+http = state.client.session
+headers = {{"X-Goog-User-Project": quota_project}}
+body = {{
+    "runtimeSpec": {{
+        "variant": "VARIANT_GPU",
+        "accelerator": gpu,
+        "shape": "SHAPE_STANDARD",
+    }}
+}}
+create_resp = http.post(
+    f"{{base_url}}/runtimes",
+    headers=headers,
+    params={{"requestId": str(uuid.uuid4())}},
+    json=body,
+)
+create_resp.raise_for_status()
+op = create_resp.json()
+
+deadline = time.monotonic() + timeout_s
+while not op.get("done", False):
+    if time.monotonic() >= deadline:
+        raise TimeoutError(f"Timed out waiting for runtime operation: {{op.get('name')}}")
+    op_name = op["name"]
+    time.sleep(2.0)
+    poll_resp = http.get(f"{{base_url}}/{{op_name}}", headers=headers)
+    poll_resp.raise_for_status()
+    op = poll_resp.json()
+
+if "error" in op:
+    raise RuntimeError(f"Colab runtime creation failed: {{json.dumps(op['error'])}}")
+
+resp = op.get("response", {{}})
+conn = resp["connectionInfo"]
+token = conn["token"]
+url = conn["url"]
+expire_raw = conn.get("expireTime")
+token_expires_at = (
+    datetime.fromisoformat(expire_raw.replace("Z", "+00:00"))
+    if expire_raw
+    else datetime.now(timezone.utc)
+)
+
+tracked_endpoints = {{s.endpoint for s in state.store.list().values()}}
+endpoint = None
+try:
+    assignments = state.client._list_assignments_tunnel()
+    matching = [
+        a for a in assignments
+        if getattr(a.accelerator, "value", None) == gpu
+    ]
+    untracked = [a for a in matching if a.endpoint not in tracked_endpoints]
+    candidates = untracked or matching
+    if candidates:
+        endpoint = candidates[-1].endpoint
+except Exception as exc:
+    print(f"[colab] Tunnel assignment lookup failed ({{exc}}); falling back to runtime name.")
+    endpoint = None
+
+if not endpoint:
+    endpoint = resp.get("name", "").removeprefix("runtimes/")
+if not endpoint:
+    raise RuntimeError(f"Could not determine tunnel endpoint from response: {{resp}}")
+
+sess = SessionState(
+    name=session_name,
+    token=token,
+    url=url,
+    endpoint=endpoint,
+    token_expires_at=token_expires_at,
+    variant="GPU",
+    accelerator=gpu,
+    machine_shape="STANDARD",
+)
+state.store.add(sess)
+print(f"[colab] Created session '{{session_name}}' (gpu={{gpu}}, endpoint={{endpoint}}).")
 """
-    res = _colab_exec(session, code, timeout=timeout, capture=True)
+    _run_local([str(colab_python), "-c", helper_code])
+
+
+def _session_exists(session: str) -> bool:
+    """Return True if a locally tracked Colab session with the exact name is active."""
+    res = subprocess.run(
+        ["colab", "status", "-s", session],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def _list_remote_runs(session: str, _timeout: int = 0) -> set[str]:
+    """Return the set of filenames currently in `/content/tetris/runs/` via REST."""
+    res = subprocess.run(
+        ["colab", "ls", "-s", session, REMOTE_RUNS_DIR],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        combined = f"{res.stdout}\n{res.stderr}".lower()
+        if "404" in combined or "not found" in combined or "no such file" in combined:
+            return set()
+        raise RuntimeError(
+            f"Could not list remote runs via `colab ls` (rc={res.returncode}):\n"
+            f"{res.stdout}{res.stderr}"
+        )
+    names: set[str] = set()
     for line in res.stdout.splitlines():
-        if line.startswith("__RUNS_JSON__"):
-            return set(json.loads(line.removeprefix("__RUNS_JSON__")))
-    raise RuntimeError(f"Could not parse remote runs listing:\n{res.stdout}")
+        entry = line.strip()
+        if not entry or entry.endswith("/") or entry.startswith("[colab]"):
+            continue
+        names.add(entry)
+    return names
 
 
 def _stream_remote_shell(
@@ -348,6 +477,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--session", type=str, default="tetris-colab")
     parser.add_argument(
+        "--quota-project",
+        type=str,
+        default=os.environ.get("COLAB_QUOTA_PROJECT", DEFAULT_QUOTA_PROJECT),
+        help=(
+            "GCP project for Colab Public API allocation (`X-Goog-User-Project`). "
+            "Set empty string '' to fall back to `colab new`."
+        ),
+    )
+    parser.add_argument(
         "--batch",
         type=Path,
         default=None,
@@ -434,7 +572,13 @@ def main() -> int:
         else:
             logger.info(f"Creating session '{args.session}' on GPU {args.gpu}...")
             session_active = True
-            _run_local(["colab", "new", "-s", args.session, "--gpu", args.gpu])
+            if args.quota_project:
+                logger.info(
+                    f"Allocating via Colab Public API (quota_project={args.quota_project})."
+                )
+                _create_session_public_api(args.session, args.gpu, args.quota_project)
+            else:
+                _run_local(["colab", "new", "-s", args.session, "--gpu", args.gpu])
             logger.info(f"Session ready ({time.monotonic() - t_phase:.1f}s).")
         _print_usage()
 
@@ -449,6 +593,20 @@ def main() -> int:
             )
         logger.info(f"Repo uploaded ({time.monotonic() - t_phase:.1f}s).")
 
+        snapshot_parts = [
+            "echo '--- REMOTE ENV ---'",
+            (
+                'uv run python -c "import sys, torch; '
+                "gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none'; "
+                "print(f'python={sys.version.split()[0]} torch={torch.__version__} "
+                "cuda={torch.cuda.is_available()} gpu={gpu}')\""
+            ),
+            "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader",
+            'echo "cpus=$(nproc)"',
+            "free -h | sed -n '1,2p'",
+            "df -h /content | tail -n 1",
+            "echo '------------------'",
+        ]
         setup_parts = [
             f"mkdir -p {shlex.quote(REMOTE_RUNS_DIR)}",
             f"tar -xzf {shlex.quote(REMOTE_ARCHIVE)} -C {shlex.quote(REMOTE_DIR)}",
@@ -456,15 +614,14 @@ def main() -> int:
         ]
         if not args.no_sync:
             setup_parts.append("uv sync --frozen")
+        setup_parts.extend(snapshot_parts)
         setup_cmd = "set -e && " + " && ".join(setup_parts)
         t_phase = time.monotonic()
-        logger.info("Unpacking repo and syncing environment...")
+        logger.info("Unpacking repo, syncing environment, and capturing snapshot...")
         _stream_remote_shell(
             args.session, setup_cmd, timeout=args.idle_timeout, logger=logger
         )
         logger.info(f"Environment ready ({time.monotonic() - t_phase:.1f}s).")
-
-        _log_remote_snapshot(args.session, args.idle_timeout, logger)
 
         for local_resume in resume_files:
             remote_resume = f"{REMOTE_RUNS_DIR}/{local_resume.name}"
@@ -491,6 +648,8 @@ def main() -> int:
         total = len(prepared_cmds)
 
         for idx, cmd in enumerate(prepared_cmds, start=1):
+            if idx == 1:
+                time.sleep(2.0)
             cmd_str = shlex.join(["uv", "run", "python", *cmd])
             train_cmd = (
                 f"cd {shlex.quote(REMOTE_DIR)} && "

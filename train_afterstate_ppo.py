@@ -3,17 +3,26 @@
 import argparse
 import json
 import math
+import multiprocessing as mp
 import random
 import time
 from collections import Counter
 from dataclasses import asdict
 from datetime import UTC, datetime
+from multiprocessing.connection import Connection
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from rl.agents.afterstate_ppo_agent import AfterstatePPOAgent, RolloutStep
+from rl.agents.runtime import (
+    VALID_AMP_MODES,
+    VALID_COMPILE_MODES,
+    resolve_runtime_config,
+)
 from rl.environments.placements import (
+    Placement,
     SimTetrisPlacementEnv,
     TetrisPlacementEnv,
     gravity_frames_for_level,
@@ -93,6 +102,29 @@ def parse_args() -> argparse.Namespace:
         help="Concatenate observable HUD level features (min(lvl,29)/29, 1/gravity_frames) to heads.",
     )
     parser.add_argument("--sim", action="store_true")
+    parser.add_argument("--num-envs", type=int, default=1)
+    parser.add_argument(
+        "--env-backend",
+        type=str,
+        default="inproc",
+        choices=["inproc", "mp"],
+    )
+    parser.add_argument(
+        "--amp",
+        type=str,
+        default="none",
+        choices=list(VALID_AMP_MODES),
+    )
+    parser.add_argument("--tf32", action="store_true")
+    parser.add_argument("--channels-last", action="store_true")
+    parser.add_argument(
+        "--compile",
+        type=str,
+        default="none",
+        choices=list(VALID_COMPILE_MODES),
+    )
+    parser.add_argument("--fused-adam", action="store_true")
+    parser.add_argument("--fast-cuda", action="store_true")
     parser.add_argument("--two-ply-test", action="store_true")
     parser.add_argument("--top-k", type=int, default=16)
     parser.add_argument(
@@ -154,6 +186,391 @@ def _save_jsonl(
     return out
 
 
+def _pack_placements(
+    placements: list[Placement],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pack legal placements into compact `(boards_uint8, lines_cleared_uint8)` arrays."""
+    if not placements:
+        return (
+            np.empty((0, 20, 10), dtype=np.uint8),
+            np.empty(0, dtype=np.uint8),
+        )
+    boards = np.stack([p.board for p in placements], axis=0).astype(
+        np.uint8, copy=False
+    )
+    lines = np.array([p.lines_cleared for p in placements], dtype=np.uint8)
+    return boards, lines
+
+
+class _SimEnvWorkerState:
+    """Single SimTetrisPlacementEnv with cached placements for index-based stepping."""
+
+    def __init__(self, env_kwargs: dict[str, Any]) -> None:
+        self.env = SimTetrisPlacementEnv(**env_kwargs)
+        self.last_placements: list[Placement] = []
+
+    def reset(
+        self, seed: int, level: int, max_lines: int | None
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        """Reset env and return packed `(cand_boards, lines_cleared, next_type)`."""
+        _, next_type, self.last_placements = self.env.reset(
+            seed=seed, level=level, max_lines=max_lines
+        )
+        cand_boards, lines_cleared = _pack_placements(self.last_placements)
+        return cand_boards, lines_cleared, next_type
+
+    def step(
+        self, action_idx: int
+    ) -> tuple[np.ndarray, np.ndarray, int, float, bool, bool, dict[str, Any]]:
+        """Step env by cached placement index and return compact arrays + info."""
+        chosen = self.last_placements[int(action_idx)]
+        _, next_type, next_placements, reward, term, trunc, info = self.env.step(chosen)
+        self.last_placements = next_placements
+        cand_boards, lines_cleared = _pack_placements(next_placements)
+        compact_info: dict[str, Any] = {
+            "lines": int(info.get("lines", 0)),
+            "d_lines": int(info.get("d_lines", 0)),
+            "score": int(info.get("score", 0)),
+            "pieces": int(info.get("pieces", 0)),
+            "current_level": int(info.get("current_level", self.env.level)),
+        }
+        return (
+            cand_boards,
+            lines_cleared,
+            next_type,
+            float(reward),
+            bool(term),
+            bool(trunc),
+            compact_info,
+        )
+
+    def close(self) -> None:
+        """Close the underlying environment."""
+        self.env.close()
+
+
+def _mp_sim_worker(conn: Connection, env_kwargs: dict[str, Any]) -> None:
+    """Worker process owning a SimTetrisPlacementEnv and caching its placements."""
+    worker = _SimEnvWorkerState(env_kwargs)
+    try:
+        while True:
+            cmd = conn.recv()
+            op = cmd[0]
+            if op == "reset":
+                _, seed, level, max_lines = cmd
+                conn.send(worker.reset(seed, level, max_lines))
+            elif op == "step":
+                _, action_idx = cmd
+                conn.send(worker.step(action_idx))
+            elif op == "close":
+                break
+            else:
+                raise ValueError(f"Unknown worker command: {op!r}")
+    finally:
+        worker.close()
+        conn.close()
+
+
+class _InProcVectorSimEnv:
+    """In-process vector wrapper over N SimTetrisPlacementEnv instances."""
+
+    def __init__(self, num_envs: int, env_kwargs: dict[str, Any]) -> None:
+        self.num_envs = num_envs
+        self._workers = [_SimEnvWorkerState(env_kwargs) for _ in range(num_envs)]
+
+    def reset_all(
+        self, specs: list[tuple[int, int, int | None]]
+    ) -> list[tuple[np.ndarray, np.ndarray, int]]:
+        """Reset all N environments with `(seed, level, max_lines)` specs."""
+        return [
+            w.reset(seed, level, max_lines)
+            for w, (seed, level, max_lines) in zip(self._workers, specs, strict=True)
+        ]
+
+    def reset_many(
+        self, resets: list[tuple[int, int, int, int | None]]
+    ) -> list[tuple[np.ndarray, np.ndarray, int]]:
+        """Reset selected `(env_idx, seed, level, max_lines)` environments."""
+        return [
+            self._workers[idx].reset(seed, level, max_lines)
+            for idx, seed, level, max_lines in resets
+        ]
+
+    def step_all(
+        self, action_indices: np.ndarray
+    ) -> list[tuple[np.ndarray, np.ndarray, int, float, bool, bool, dict[str, Any]]]:
+        """Step all N environments with their chosen placement indices."""
+        return [
+            w.step(int(act_idx))
+            for w, act_idx in zip(self._workers, action_indices, strict=True)
+        ]
+
+    def close(self) -> None:
+        """Close all environments."""
+        for w in self._workers:
+            w.close()
+
+
+class _MpVectorSimEnv:
+    """Multiprocessing (spawn) vector wrapper over N SimTetrisPlacementEnv workers."""
+
+    def __init__(self, num_envs: int, env_kwargs: dict[str, Any]) -> None:
+        self.num_envs = num_envs
+        ctx = mp.get_context("spawn")
+        self._conns: list[Connection] = []
+        self._procs: list[Any] = []
+        for _ in range(num_envs):
+            parent_conn, child_conn = ctx.Pipe()
+            proc = ctx.Process(
+                target=_mp_sim_worker,
+                args=(child_conn, env_kwargs),
+                daemon=True,
+            )
+            proc.start()
+            child_conn.close()
+            self._conns.append(parent_conn)
+            self._procs.append(proc)
+
+    def reset_all(
+        self, specs: list[tuple[int, int, int | None]]
+    ) -> list[tuple[np.ndarray, np.ndarray, int]]:
+        """Reset all N workers in parallel."""
+        for conn, (seed, level, max_lines) in zip(self._conns, specs, strict=True):
+            conn.send(("reset", seed, level, max_lines))
+        return [conn.recv() for conn in self._conns]
+
+    def reset_many(
+        self, resets: list[tuple[int, int, int, int | None]]
+    ) -> list[tuple[np.ndarray, np.ndarray, int]]:
+        """Reset selected workers in parallel."""
+        for idx, seed, level, max_lines in resets:
+            self._conns[idx].send(("reset", seed, level, max_lines))
+        return [self._conns[idx].recv() for idx, _, _, _ in resets]
+
+    def step_all(
+        self, action_indices: np.ndarray
+    ) -> list[tuple[np.ndarray, np.ndarray, int, float, bool, bool, dict[str, Any]]]:
+        """Step all N workers in parallel."""
+        for conn, act_idx in zip(self._conns, action_indices, strict=True):
+            conn.send(("step", int(act_idx)))
+        return [conn.recv() for conn in self._conns]
+
+    def close(self) -> None:
+        """Shut down all worker processes and close pipes cleanly."""
+        for conn in self._conns:
+            try:
+                conn.send(("close",))
+            except (BrokenPipeError, EOFError, OSError):
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        for proc in self._procs:
+            proc.join(timeout=5.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=1.0)
+        self._conns.clear()
+        self._procs.clear()
+
+
+def _make_vector_sim_env(
+    num_envs: int,
+    backend: str,
+    env_kwargs: dict[str, Any],
+) -> _InProcVectorSimEnv | _MpVectorSimEnv:
+    """Create a vector SimTetrisPlacementEnv using the requested backend."""
+    if backend == "mp":
+        return _MpVectorSimEnv(num_envs, env_kwargs)
+    return _InProcVectorSimEnv(num_envs, env_kwargs)
+
+
+def _summarize_eval(
+    eps: list[EpisodeResults],
+    clear_counts: Counter,
+    mid_holes: list[int],
+    mid_wells: list[int],
+    mid_right_well: list[bool],
+    first_hole_pcs: list[int],
+    scores_at_130: list[int],
+    scores_at_230: list[int],
+) -> dict[str, float]:
+    """Aggregate evaluation metrics across completed episodes."""
+    tot_lines = sum(r.lines or 0 for r in eps)
+    tot_score = sum(r.score or 0 for r in eps)
+    avg_lines = tot_lines / len(eps)
+    avg_score = tot_score / len(eps)
+    max_score = max(r.score or 0 for r in eps)
+    avg_pcs = sum(r.length for r in eps) / len(eps)
+    avg_ret = sum(r.total_reward for r in eps) / len(eps)
+    max_lines = max(r.lines or 0 for r in eps)
+    tetris_rate = (4.0 * clear_counts[4] / tot_lines) if tot_lines > 0 else 0.0
+    pts_per_line = (tot_score / tot_lines) if tot_lines > 0 else 0.0
+    return {
+        "avg_lines": avg_lines,
+        "max_lines": float(max_lines),
+        "avg_score": avg_score,
+        "max_score": float(max_score),
+        "tetris_rate": tetris_rate,
+        "pts_per_line": pts_per_line,
+        "score_at_130": float(np.mean(scores_at_130)) if scores_at_130 else 0.0,
+        "reached_130": float(len(scores_at_130)),
+        "score_at_230": float(np.mean(scores_at_230)) if scores_at_230 else 0.0,
+        "reached_230": float(len(scores_at_230)),
+        "avg_pcs": avg_pcs,
+        "avg_ret": avg_ret,
+        "mid_holes": float(np.mean(mid_holes)) if mid_holes else 0.0,
+        "first_hole_pc": float(np.mean(first_hole_pcs)) if first_hole_pcs else 0.0,
+        "avg_well_depth": float(np.mean(mid_wells)) if mid_wells else 0.0,
+        "right_well_rate": float(np.mean(mid_right_well)) if mid_right_well else 0.0,
+    }
+
+
+def _eval_sim_batched(
+    env: SimTetrisPlacementEnv,
+    agent: AfterstatePPOAgent,
+    *,
+    n_episodes: int,
+    seed_start: int,
+) -> tuple[list[EpisodeResults], dict[str, float], Counter]:
+    """Run N greedy 1-ply SimTetrisPlacementEnv episodes in parallel in-process."""
+    envs = [
+        SimTetrisPlacementEnv(
+            level=env.level,
+            line_weight=env.line_weight,
+            reward_mode=env.reward_mode,
+            survival_bonus=env.survival_bonus,
+            game_over_penalty=env.game_over_penalty,
+            max_pieces=env.max_pieces,
+            max_lines=env.max_lines,
+        )
+        for _ in range(n_episodes)
+    ]
+    clear_counts: Counter = Counter()
+    placements_list: list[list[Placement]] = []
+    next_types: list[int] = []
+    cur_levels: list[int] = []
+    active: list[bool] = []
+    t0_list: list[float] = []
+    elapsed_list: list[float] = [0.0] * n_episodes
+    total_rewards: list[float] = [0.0] * n_episodes
+    last_rewards: list[float] = [0.0] * n_episodes
+    pieces_list: list[int] = [0] * n_episodes
+    last_infos: list[dict[str, Any]] = [{} for _ in range(n_episodes)]
+    ep_holes_list: list[list[int]] = [[] for _ in range(n_episodes)]
+    ep_wells_list: list[list[int]] = [[] for _ in range(n_episodes)]
+    ep_right_well_list: list[list[bool]] = [[] for _ in range(n_episodes)]
+    fh_list: list[int | None] = [None] * n_episodes
+    s130_list: list[int | None] = [None] * n_episodes
+    s230_list: list[int | None] = [None] * n_episodes
+
+    for i in range(n_episodes):
+        _, next_type, placements = envs[i].reset(
+            seed=seed_start + i, level=env.level, max_lines=env.max_lines
+        )
+        t0_list.append(time.perf_counter())
+        placements_list.append(placements)
+        next_types.append(next_type)
+        cur_levels.append(env.level)
+        active.append(bool(placements))
+
+    while any(active):
+        active_indices = [i for i, is_active in enumerate(active) if is_active]
+        boards_batch: list[np.ndarray] = []
+        lc_batch: list[np.ndarray] = []
+        nt_batch: list[int] = []
+        lvl_batch: list[int] = []
+        for i in active_indices:
+            boards_i, lc_i = _pack_placements(placements_list[i])
+            boards_batch.append(boards_i)
+            lc_batch.append(lc_i)
+            nt_batch.append(next_types[i])
+            lvl_batch.append(cur_levels[i])
+
+        act_indices, _, _, _ = agent.select_placements_batch(
+            boards_batch,
+            lc_batch,
+            nt_batch,
+            greedy=True,
+            current_levels=lvl_batch,
+        )
+        for pos, i in enumerate(active_indices):
+            chosen_p = placements_list[i][int(act_indices[pos])]
+            if chosen_p.lines_cleared > 0:
+                clear_counts[chosen_p.lines_cleared] += 1
+            board, next_type, placements, reward, term, trunc, info = envs[i].step(
+                chosen_p
+            )
+            cur_levels[i] = int(info.get("current_level", cur_levels[i]))
+            total_rewards[i] += reward
+            last_rewards[i] = reward
+            pieces_list[i] += 1
+            last_infos[i] = info
+            cur_lines = int(info.get("lines", 0))
+            cur_score = int(info.get("score", 0))
+            if s130_list[i] is None and cur_lines >= 130:
+                s130_list[i] = cur_score
+            if s230_list[i] is None and cur_lines >= 230:
+                s230_list[i] = cur_score
+            h, well_d, is_rw = _board_stack_metrics(board)
+            ep_holes_list[i].append(h)
+            ep_wells_list[i].append(well_d)
+            ep_right_well_list[i].append(is_rw)
+            if fh_list[i] is None and h > 0:
+                fh_list[i] = pieces_list[i]
+            next_types[i] = next_type
+            placements_list[i] = placements
+            if term or trunc or not placements:
+                active[i] = False
+                elapsed_list[i] = time.perf_counter() - t0_list[i]
+
+    eps: list[EpisodeResults] = []
+    mid_holes: list[int] = []
+    mid_wells: list[int] = []
+    mid_right_well: list[bool] = []
+    first_hole_pcs: list[int] = []
+    scores_at_130: list[int] = []
+    scores_at_230: list[int] = []
+    for i in range(n_episodes):
+        fh_i = fh_list[i]
+        if fh_i is not None:
+            first_hole_pcs.append(fh_i)
+        s130_i = s130_list[i]
+        if s130_i is not None:
+            scores_at_130.append(s130_i)
+        s230_i = s230_list[i]
+        if s230_i is not None:
+            scores_at_230.append(s230_i)
+        trim = slice(None, -5) if len(ep_holes_list[i]) > 5 else slice(None)
+        mid_holes.extend(ep_holes_list[i][trim])
+        mid_wells.extend(ep_wells_list[i][trim])
+        mid_right_well.extend(ep_right_well_list[i][trim])
+        eps.append(
+            EpisodeResults(
+                last_reward=last_rewards[i],
+                total_reward=total_rewards[i],
+                length=pieces_list[i],
+                elapsed_time=elapsed_list[i],
+                solved=False,
+                score=last_infos[i].get("score"),
+                lines=last_infos[i].get("lines"),
+            )
+        )
+
+    diag = _summarize_eval(
+        eps,
+        clear_counts,
+        mid_holes,
+        mid_wells,
+        mid_right_well,
+        first_hole_pcs,
+        scores_at_130,
+        scores_at_230,
+    )
+    return eps, diag, clear_counts
+
+
 def eval_episodes(
     env: SimTetrisPlacementEnv | TetrisPlacementEnv,
     agent: AfterstatePPOAgent,
@@ -165,6 +582,14 @@ def eval_episodes(
     max_moves_per_drop: int = 16,
     prior_weight: float = 0.0,
 ) -> tuple[list[EpisodeResults], dict[str, float], Counter]:
+    if isinstance(env, SimTetrisPlacementEnv) and not two_ply and n_episodes > 1:
+        return _eval_sim_batched(
+            env,
+            agent,
+            n_episodes=n_episodes,
+            seed_start=seed_start,
+        )
+
     eps: list[EpisodeResults] = []
     clear_counts: Counter = Counter()
     mid_holes: list[int] = []
@@ -259,34 +684,16 @@ def eval_episodes(
             )
         )
 
-    tot_lines = sum(r.lines or 0 for r in eps)
-    tot_score = sum(r.score or 0 for r in eps)
-    avg_lines = tot_lines / len(eps)
-    avg_score = tot_score / len(eps)
-    max_score = max(r.score or 0 for r in eps)
-    avg_pcs = sum(r.length for r in eps) / len(eps)
-    avg_ret = sum(r.total_reward for r in eps) / len(eps)
-    max_lines = max(r.lines or 0 for r in eps)
-    tetris_rate = (4.0 * clear_counts[4] / tot_lines) if tot_lines > 0 else 0.0
-    pts_per_line = (tot_score / tot_lines) if tot_lines > 0 else 0.0
-    diag = {
-        "avg_lines": avg_lines,
-        "max_lines": float(max_lines),
-        "avg_score": avg_score,
-        "max_score": float(max_score),
-        "tetris_rate": tetris_rate,
-        "pts_per_line": pts_per_line,
-        "score_at_130": float(np.mean(scores_at_130)) if scores_at_130 else 0.0,
-        "reached_130": float(len(scores_at_130)),
-        "score_at_230": float(np.mean(scores_at_230)) if scores_at_230 else 0.0,
-        "reached_230": float(len(scores_at_230)),
-        "avg_pcs": avg_pcs,
-        "avg_ret": avg_ret,
-        "mid_holes": float(np.mean(mid_holes)) if mid_holes else 0.0,
-        "first_hole_pc": float(np.mean(first_hole_pcs)) if first_hole_pcs else 0.0,
-        "avg_well_depth": float(np.mean(mid_wells)) if mid_wells else 0.0,
-        "right_well_rate": float(np.mean(mid_right_well)) if mid_right_well else 0.0,
-    }
+    diag = _summarize_eval(
+        eps,
+        clear_counts,
+        mid_holes,
+        mid_wells,
+        mid_right_well,
+        first_hole_pcs,
+        scores_at_130,
+        scores_at_230,
+    )
     return eps, diag, clear_counts
 
 
@@ -310,11 +717,28 @@ def _format_eval(label: str, diag: dict[str, float], clears: Counter) -> str:
 
 def main() -> None:
     args = parse_args()
+    if args.num_envs < 1:
+        raise ValueError(f"--num-envs must be >= 1, got {args.num_envs}.")
+    if args.num_envs > 1 and not args.sim:
+        raise ValueError(
+            "--num-envs > 1 requires --sim (multi-env rollout is only supported for SimTetrisPlacementEnv)."
+        )
+
     random.seed(args.seed)
     np.random.seed(args.seed)
     import torch
 
     torch.manual_seed(args.seed)
+
+    runtime_cfg = resolve_runtime_config(
+        args.device,
+        amp=args.amp,
+        tf32=args.tf32,
+        fused_adam=args.fused_adam,
+        channels_last=args.channels_last,
+        compile_mode=args.compile,
+        fast_cuda=args.fast_cuda,
+    )
 
     mode_tag = "sim-" if args.sim else ""
     exp_name = (
@@ -325,15 +749,21 @@ def main() -> None:
     best_ckpt = f"runs/{exp_name}-{run_id}-best.pt"
     final_ckpt = f"runs/{exp_name}-{run_id}-final.pt"
 
+    env_kwargs: dict[str, Any] = {
+        "level": args.level,
+        "line_weight": args.line_weight,
+        "reward_mode": args.reward_mode,
+        "survival_bonus": args.survival_bonus,
+        "game_over_penalty": args.game_over_penalty,
+        "max_pieces": args.max_pieces,
+        "max_lines": args.max_lines,
+    }
     env_cls = SimTetrisPlacementEnv if args.sim else TetrisPlacementEnv
-    train_env = env_cls(
-        level=args.level,
-        line_weight=args.line_weight,
-        reward_mode=args.reward_mode,
-        survival_bonus=args.survival_bonus,
-        game_over_penalty=args.game_over_penalty,
-        max_pieces=args.max_pieces,
-        max_lines=args.max_lines,
+    train_env = env_cls(**env_kwargs)
+    vec_env: _InProcVectorSimEnv | _MpVectorSimEnv | None = (
+        _make_vector_sim_env(args.num_envs, args.env_backend, env_kwargs)
+        if args.num_envs > 1
+        else None
     )
     max_moves = max(1, gravity_frames_for_level(args.level) // 2)
     agent = AfterstatePPOAgent(
@@ -358,12 +788,12 @@ def main() -> None:
         line_weight=args.line_weight,
         reward_mode=args.reward_mode,
         survival_bonus=args.survival_bonus,
-        device=args.device,
+        runtime=runtime_cfg,
     )
     resumed_meta: dict = {}
     if args.resume is not None:
         resumed_meta = agent.load(args.resume, load_optimizer=True)
-    n_params = sum(p.numel() for p in agent.net.parameters())
+    n_params = sum(p.numel() for p in agent._raw_net.parameters())
     total_updates = math.ceil(args.total_pieces / args.rollout_pieces)
 
     resume_line = (
@@ -382,14 +812,17 @@ def main() -> None:
         if args.ks_prob > 0 and args.sim
         else (f" (max_lines={args.max_lines})" if args.max_lines is not None else "")
     )
+    runtime_dict = runtime_cfg.to_dict()
     print(
         f"=== Run Summary ===\n"
         f"  Experiment : {exp_name}\n"
-        f"  Train Env  : {'SimTetrisPlacementEnv (1:1 NumPy)' if args.sim else 'TetrisPlacementEnv (real NES)'}\n"
+        f"  Train Env  : {'SimTetrisPlacementEnv (1:1 NumPy)' if args.sim else 'TetrisPlacementEnv (real NES)'} "
+        f"(num_envs={args.num_envs}, backend={args.env_backend})\n"
         f"  Level      : {args.level}{mix_desc}\n"
         f"  Reward     : mode={args.reward_mode}, line_weight={args.line_weight}, survival={args.survival_bonus}, game_over=-{args.game_over_penalty}\n"
         f"  Budget     : {args.total_pieces:,} pcs ({total_updates} updates x {args.rollout_pieces} pcs), best_metric={args.best_metric}\n"
         f"  Agent      : AfterstatePPOAgent (c={args.channels}, b={args.num_blocks}, lvl_feat={args.level_features}, critic={critic_desc}, params={n_params:,}, device={agent.device})\n"
+        f"  Runtime    : {runtime_dict}\n"
         f"  PPO        : lr={args.lr}->{args.lr_end} (warmup={args.lr_warmup_frac:.0%}), ent={args.ent_coef}, clip={args.clip_coef}, epochs={args.update_epochs}, mb={args.minibatch_size}\n"
         f"{resume_line}"
         f"  Seed       : {args.seed}\n"
@@ -413,30 +846,64 @@ def main() -> None:
     ep_idx = 0
     eval_seed = args.seed + 5000
 
-    def _reset_train_ep(ep_number: int) -> tuple[np.ndarray, int, list, int]:
-        if isinstance(train_env, SimTetrisPlacementEnv) and args.ks_prob > 0.0:
-            if random.random() < args.ks_prob:
-                b, nt, pls = train_env.reset(
-                    seed=args.seed + ep_number, level=29, max_lines=args.ks_max_lines
-                )
-                return b, nt, pls, 29
-            b, nt, pls = train_env.reset(
-                seed=args.seed + ep_number, level=args.level, max_lines=args.max_lines
-            )
-            return b, nt, pls, args.level
-        b, nt, pls = train_env.reset(seed=args.seed + ep_number)
+    def _sample_ep_spec(ep_number: int) -> tuple[int, int, int | None]:
+        seed = args.seed + ep_number
+        if args.sim and args.ks_prob > 0.0 and random.random() < args.ks_prob:
+            return seed, 29, args.ks_max_lines
+        return seed, args.level, args.max_lines
+
+    def _reset_train_ep(ep_number: int) -> tuple[np.ndarray, int, list[Placement], int]:
+        seed, lvl, max_l = _sample_ep_spec(ep_number)
+        if isinstance(train_env, SimTetrisPlacementEnv):
+            b, nt, pls = train_env.reset(seed=seed, level=lvl, max_lines=max_l)
+            return b, nt, pls, lvl
+        b, nt, pls = train_env.reset(seed=seed)
         return b, nt, pls, args.level
 
-    _, next_type, placements, cur_level = _reset_train_ep(ep_idx)
+    next_type = 0
+    placements: list[Placement] = []
+    cur_level = args.level
     ep_t0 = time.perf_counter()
     ep_ret = 0.0
     ep_last_r = 0.0
     ep_len = 0
+
+    env_boards: list[np.ndarray] = []
+    env_lines_cleared: list[np.ndarray] = []
+    env_next_types: list[int] = []
+    env_cur_levels: list[int] = []
+    env_ep_t0: list[float] = []
+    env_ep_ret: list[float] = []
+    env_ep_last_r: list[float] = []
+    env_ep_len: list[int] = []
+
     t_train_start = time.perf_counter()
     run_pieces = 0
     warmup_updates = int(total_updates * args.lr_warmup_frac)
 
     try:
+        if vec_env is not None:
+            init_specs: list[tuple[int, int, int | None]] = []
+            for _ in range(args.num_envs):
+                init_specs.append(_sample_ep_spec(ep_idx))
+                ep_idx += 1
+            init_res = vec_env.reset_all(init_specs)
+            now = time.perf_counter()
+            for (_seed, lvl, _max_l), (b_i, lc_i, nt_i) in zip(
+                init_specs, init_res, strict=True
+            ):
+                env_boards.append(b_i)
+                env_lines_cleared.append(lc_i)
+                env_next_types.append(nt_i)
+                env_cur_levels.append(lvl)
+                env_ep_t0.append(now)
+                env_ep_ret.append(0.0)
+                env_ep_last_r.append(0.0)
+                env_ep_len.append(0)
+        else:
+            _, next_type, placements, cur_level = _reset_train_ep(ep_idx)
+            ep_t0 = time.perf_counter()
+
         for upd in range(1, total_updates + 1):
             if warmup_updates > 0 and upd <= warmup_updates:
                 cur_lr = args.lr * upd / warmup_updates
@@ -448,63 +915,165 @@ def main() -> None:
                 )
             agent.optimizer.param_groups[0]["lr"] = cur_lr
 
-            rollout: list[RolloutStep] = []
-            while len(rollout) < args.rollout_pieces:
-                cand_boards = np.stack([p.board for p in placements], axis=0)
-                chosen_p, act_idx, log_prob, val_before, val_after = (
-                    agent.select_placement(
-                        placements, next_type, greedy=False, current_level=cur_level
-                    )
-                )
-                step_level = cur_level
-                _, next_next_type, next_placements, reward, term, trunc, info = (
-                    train_env.step(chosen_p)
-                )
-                cur_level = int(info.get("current_level", cur_level))
-                done = term or trunc
-                rollout.append(
-                    RolloutStep(
-                        cand_boards=cand_boards,
-                        next_piece=next_type,
-                        action_idx=act_idx,
-                        old_log_prob=log_prob,
-                        value_before=val_before,
-                        value_after=val_after,
-                        reward=reward,
-                        done=done,
-                        level=step_level,
-                    )
-                )
-                ep_ret += reward
-                ep_last_r = reward
-                ep_len += 1
-                total_pieces += 1
-                run_pieces += 1
-
-                if done or not next_placements:
-                    total_lines += info.get("lines", 0)
-                    episodes.append(
-                        EpisodeResults(
-                            last_reward=ep_last_r,
-                            total_reward=ep_ret,
-                            length=ep_len,
-                            elapsed_time=time.perf_counter() - ep_t0,
-                            solved=False,
-                            score=info.get("score"),
-                            lines=info.get("lines"),
+            if vec_env is not None:
+                per_env_rollout: list[list[RolloutStep]] = [
+                    [] for _ in range(args.num_envs)
+                ]
+                collected = 0
+                while collected < args.rollout_pieces:
+                    act_indices, log_probs, vals_before, vals_after = (
+                        agent.select_placements_batch(
+                            env_boards,
+                            env_lines_cleared,
+                            env_next_types,
+                            greedy=False,
+                            current_levels=env_cur_levels,
                         )
                     )
-                    ep_idx += 1
-                    _, next_type, placements, cur_level = _reset_train_ep(ep_idx)
-                    ep_t0 = time.perf_counter()
-                    ep_ret = 0.0
-                    ep_last_r = 0.0
-                    ep_len = 0
-                else:
-                    next_type = next_next_type
-                    placements = next_placements
+                    step_results = vec_env.step_all(act_indices)
+                    done_resets: list[tuple[int, int, int, int | None]] = []
+                    for i in range(args.num_envs):
+                        (
+                            next_boards,
+                            next_lc,
+                            next_nt,
+                            reward,
+                            term,
+                            trunc,
+                            info,
+                        ) = step_results[i]
+                        done = term or trunc or len(next_boards) == 0
+                        per_env_rollout[i].append(
+                            RolloutStep(
+                                cand_boards=env_boards[i],
+                                next_piece=env_next_types[i],
+                                action_idx=int(act_indices[i]),
+                                old_log_prob=float(log_probs[i]),
+                                value_before=float(vals_before[i]),
+                                value_after=float(vals_after[i]),
+                                reward=reward,
+                                done=done,
+                                level=env_cur_levels[i],
+                            )
+                        )
+                        collected += 1
+                        env_ep_ret[i] += reward
+                        env_ep_last_r[i] = reward
+                        env_ep_len[i] += 1
+                        total_pieces += 1
+                        run_pieces += 1
 
-            stats = agent.update(rollout, last_value=rollout[-1].value_after)
+                        if done:
+                            total_lines += int(info.get("lines", 0))
+                            episodes.append(
+                                EpisodeResults(
+                                    last_reward=env_ep_last_r[i],
+                                    total_reward=env_ep_ret[i],
+                                    length=env_ep_len[i],
+                                    elapsed_time=time.perf_counter() - env_ep_t0[i],
+                                    solved=False,
+                                    score=info.get("score"),
+                                    lines=info.get("lines"),
+                                )
+                            )
+                            seed_i, lvl_i, max_l_i = _sample_ep_spec(ep_idx)
+                            ep_idx += 1
+                            done_resets.append((i, seed_i, lvl_i, max_l_i))
+                        else:
+                            env_boards[i] = next_boards
+                            env_lines_cleared[i] = next_lc
+                            env_next_types[i] = next_nt
+                            env_cur_levels[i] = int(
+                                info.get("current_level", env_cur_levels[i])
+                            )
+
+                    if done_resets:
+                        reset_outputs = vec_env.reset_many(done_resets)
+                        now = time.perf_counter()
+                        for (i, _seed, lvl_i, _max_l), (b_i, lc_i, nt_i) in zip(
+                            done_resets, reset_outputs, strict=True
+                        ):
+                            env_boards[i] = b_i
+                            env_lines_cleared[i] = lc_i
+                            env_next_types[i] = nt_i
+                            env_cur_levels[i] = lvl_i
+                            env_ep_t0[i] = now
+                            env_ep_ret[i] = 0.0
+                            env_ep_last_r[i] = 0.0
+                            env_ep_len[i] = 0
+
+                last_values = [
+                    0.0 if (not traj or traj[-1].done) else traj[-1].value_after
+                    for traj in per_env_rollout
+                ]
+                stats = agent.update(per_env_rollout, last_value=last_values)
+            else:
+                rollout: list[RolloutStep] = []
+                while len(rollout) < args.rollout_pieces:
+                    cand_boards = np.stack([p.board for p in placements], axis=0)
+                    chosen_p, act_idx, log_prob, val_before, val_after = (
+                        agent.select_placement(
+                            placements,
+                            next_type,
+                            greedy=False,
+                            current_level=cur_level,
+                            cand_boards=cand_boards,
+                        )
+                    )
+                    step_level = cur_level
+                    _, next_next_type, next_placements, reward, term, trunc, info = (
+                        train_env.step(chosen_p)
+                    )
+                    cur_level = int(info.get("current_level", cur_level))
+                    done = term or trunc
+                    rollout.append(
+                        RolloutStep(
+                            cand_boards=cand_boards,
+                            next_piece=next_type,
+                            action_idx=act_idx,
+                            old_log_prob=log_prob,
+                            value_before=val_before,
+                            value_after=val_after,
+                            reward=reward,
+                            done=done,
+                            level=step_level,
+                        )
+                    )
+                    ep_ret += reward
+                    ep_last_r = reward
+                    ep_len += 1
+                    total_pieces += 1
+                    run_pieces += 1
+
+                    if done or not next_placements:
+                        total_lines += info.get("lines", 0)
+                        episodes.append(
+                            EpisodeResults(
+                                last_reward=ep_last_r,
+                                total_reward=ep_ret,
+                                length=ep_len,
+                                elapsed_time=time.perf_counter() - ep_t0,
+                                solved=False,
+                                score=info.get("score"),
+                                lines=info.get("lines"),
+                            )
+                        )
+                        ep_idx += 1
+                        _, next_type, placements, cur_level = _reset_train_ep(ep_idx)
+                        ep_t0 = time.perf_counter()
+                        ep_ret = 0.0
+                        ep_last_r = 0.0
+                        ep_len = 0
+                    else:
+                        next_type = next_next_type
+                        placements = next_placements
+
+                last_val = (
+                    0.0
+                    if (not rollout or rollout[-1].done)
+                    else rollout[-1].value_after
+                )
+                stats = agent.update(rollout, last_value=last_val)
             stats["lr"] = cur_lr
             stats_history.append(stats)
 
@@ -582,6 +1151,9 @@ def main() -> None:
                 "num_blocks": args.num_blocks,
                 "n_params": n_params,
                 "sim_train": args.sim,
+                "num_envs": args.num_envs,
+                "env_backend": args.env_backend,
+                "runtime": runtime_dict,
                 "level": args.level,
                 "reward_mode": args.reward_mode,
                 "line_weight": args.line_weight,
@@ -676,7 +1248,7 @@ def main() -> None:
                     line_weight=args.line_weight,
                     reward_mode=args.reward_mode,
                     survival_bonus=args.survival_bonus,
-                    device=args.device,
+                    runtime=runtime_cfg,
                 )
                 best_agent.load(best_ckpt, load_optimizer=False)
                 _, bd1, bc1 = eval_episodes(
@@ -768,6 +1340,8 @@ def main() -> None:
                 },
             )
     finally:
+        if vec_env is not None:
+            vec_env.close()
         train_env.close()
 
 

@@ -22,10 +22,10 @@ Instrucciones operativas y contexto técnico para agentes de código que trabaje
 - Bitácora completa: `EXPERIMENTS.md` (Exp. 1–23) y `NOTES.md`.
 
 ## Ejecución remota en Colab (GPU L4)
-- `run_colab.py` levanta una sesión de Colab (`--gpu` en `T4`/`L4`/`G4`/`A100`/`H100`, `L4` por defecto a `2.73 CU/hr`), empaqueta solo el código (`rl/`, `*.py`, `pyproject.toml`, `uv.lock`), corre `uv sync --frozen` (Python `3.13.18` + `torch` CUDA), ejecuta uno o varios CLIs con `--device cuda` por defecto, hace *streaming* de stdout/stderr, descarga los nuevos `runs/*.jsonl` y `runs/*.pt` al terminar cada corrida y apaga la VM con reintentos + verificación en `finally` (también ante `SIGINT`/`SIGTERM`, salvo `--keep-session`).
+- `run_colab.py` levanta una sesión de Colab (`--gpu` en `T4`/`L4`/`G4`/`A100`/`H100`, `L4` por defecto a `2.73 CU/hr`) aprovisionando vía Colab Public API (`--quota-project` / `COLAB_QUOTA_PROJECT`, por defecto `gen-lang-client-0881044613`), empaqueta solo el código (`rl/`, `*.py`, `pyproject.toml`, `uv.lock`), corre `uv sync --frozen` (Python `3.13.18` + `torch` CUDA), ejecuta uno o varios CLIs con `--device cuda` por defecto, hace *streaming* de stdout/stderr, usa `colab ls` REST para detectar/descargar nuevos `runs/*.jsonl` y `runs/*.pt` al terminar cada corrida y apaga la VM con reintentos + verificación en `finally` (también ante `SIGINT`/`SIGTERM`, salvo `--keep-session`).
 - Soporta `--resume <checkpoint_local>` automáticamente (lo sube una sola vez y reescribe el path remoto); `--resume` existe en `train_afterstate.py` y `train_afterstate_ppo.py`.
 - Soporta multi-runs/ablaciones en una sola VM con `--batch <archivo>` (una línea por comando, `#` comentarios) y `--continue-on-error`.
-- Referencia medida en `Exp. 23` smoke (`4,096` pcs, L4): `84.1 pcs/s` (`~3.0×` vs `~28.0 pcs/s` en `mps` local).
+- Flags recomendados de producción para entrenamiento rápido en L4 (`train_afterstate_ppo.py`): `--sim --num-envs 16 --env-backend mp --fast-cuda --rollout-pieces 2048 --minibatch-size 32` (`--fast-cuda` activa `tf32`, `fused_adam`, `bf16`, `channels_last` y `compile=default`; medido en `Exp. 24-perf`: `~237 pcs/s` proyectado, `~313k pcs/CU`, `~3.2 CU` / `~1.2 h` por `1M` pcs, vs `84.1 pcs/s` baseline en `Exp. 23` y `~28.0 pcs/s` en `mps` local).
 - `colab exec` corta tras silencio > `--timeout` (30s por defecto); `run_colab.py` usa streaming + `--idle-timeout 600`.
 
 ## Gotchas y problemas conocidos

@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
@@ -22,17 +23,28 @@ from rl.environments.placements import (
 )
 
 from .afterstate_agent import _one_hot_pieces, _ResBlock
-from .vision import select_device, validate_checkpoint_config
+from .runtime import (
+    RuntimeConfig,
+    apply_backend_flags,
+    autocast_context,
+    format_board_tensor,
+    make_adam,
+    prepare_module,
+    resolve_runtime_config,
+)
+from .vision import validate_checkpoint_config
 
 LEVEL_FEATURE_DIM = 2
+_INV_GRAVITY_LUT = np.array(
+    [1.0 / gravity_frames_for_level(lv) for lv in range(30)], dtype=np.float32
+)
 
 
 def _level_features_tensor(levels: np.ndarray, device: torch.device) -> torch.Tensor:
     """Build observable `(N, 2)` level features: `(min(lvl, 29)/29, 1/gravity_frames)`."""
-    lvl_norm = np.minimum(levels, 29).astype(np.float32) / 29.0
-    inv_g = np.array(
-        [1.0 / gravity_frames_for_level(int(lv)) for lv in levels], dtype=np.float32
-    )
+    clamped = np.clip(levels, 0, 29)
+    lvl_norm = clamped.astype(np.float32) / 29.0
+    inv_g = _INV_GRAVITY_LUT[clamped]
     arr = np.stack([lvl_norm, inv_g], axis=1)
     return torch.from_numpy(arr).to(device)
 
@@ -180,8 +192,8 @@ class AfterstateActorCritic(nn.Module):
 
     def _critic_scalar(self, raw: torch.Tensor) -> torch.Tensor:
         if self.critic_mode == "hl_gauss":
-            probs = torch.softmax(raw, dim=-1)
-            centers = self.get_buffer("hl_centers")
+            probs = torch.softmax(raw.float(), dim=-1)
+            centers = self.get_buffer("hl_centers").float()
             return (probs * centers).sum(dim=-1)
         return raw.squeeze(-1)
 
@@ -223,6 +235,16 @@ class AfterstateActorCritic(nn.Module):
             self._critic_scalar(raw_v),
             raw_v,
         )
+
+    def forward(
+        self,
+        boards: torch.Tensor,
+        next_pieces: torch.Tensor | None = None,
+        level_feats: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode boards and return `(actor_logits, scalar_values, raw_critic_outputs)`."""
+        feats = self.encode_boards(boards)
+        return self.score_both_raw_from_features(feats, next_pieces, level_feats)
 
 
 @dataclass(slots=True)
@@ -312,6 +334,7 @@ class AfterstatePPOAgent:
         reward_mode: str = "nes",
         survival_bonus: float = 0.01,
         device: str | None = None,
+        runtime: RuntimeConfig | None = None,
     ):
         self.channels = channels
         self.num_blocks = num_blocks
@@ -333,8 +356,13 @@ class AfterstatePPOAgent:
         self.reward_mode = reward_mode
         self.survival_bonus = survival_bonus
 
-        self.device = select_device(device)
-        self.net = AfterstateActorCritic(
+        self.runtime = (
+            runtime if runtime is not None else resolve_runtime_config(device)
+        )
+        self.device = self.runtime.device
+        apply_backend_flags(self.runtime)
+
+        net = AfterstateActorCritic(
             include_next_piece=include_next_piece,
             include_level_features=include_level_features,
             channels=channels,
@@ -343,8 +371,13 @@ class AfterstatePPOAgent:
             hl_num_bins=hl_num_bins,
             hl_v_min=hl_v_min,
             hl_v_max=hl_v_max,
-        ).to(self.device)
-        self.optimizer = torch.optim.Adam(self.net.parameters(), lr=learning_rate)
+        )
+        raw_net, exec_net = prepare_module(net, self.runtime)
+        self._raw_net: AfterstateActorCritic = cast(AfterstateActorCritic, raw_net)
+        self.net: nn.Module = exec_net
+        self.optimizer = make_adam(
+            self._raw_net.parameters(), lr=learning_rate, cfg=self.runtime
+        )
         self.vf_loss_fn = nn.SmoothL1Loss(beta=vf_loss_beta)
 
         self.num_updates = 0
@@ -358,6 +391,25 @@ class AfterstatePPOAgent:
             level=level,
         )
 
+    def _immediate_rewards_from_lines(
+        self, lines_cleared: np.ndarray, level: int = 0
+    ) -> np.ndarray:
+        """Vectorized immediate rewards for an array of `lines_cleared` values."""
+        lut = np.array(
+            [
+                self.survival_bonus
+                + compute_line_reward(
+                    d,
+                    line_weight=self.line_weight,
+                    reward_mode=self.reward_mode,
+                    level=level,
+                )
+                for d in range(5)
+            ],
+            dtype=np.float32,
+        )
+        return lut[np.clip(lines_cleared, 0, 4)]
+
     def _score_candidates(
         self, boards: np.ndarray, next_piece_type: int, current_level: int = 0
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -365,7 +417,7 @@ class AfterstatePPOAgent:
             b_t = torch.from_numpy(boards[:, None, :, :]).to(
                 self.device, dtype=torch.float32
             )
-            feats = self.net.encode_boards(b_t)
+            b_t = format_board_tensor(b_t, self.runtime)
             n_t = (
                 _one_hot_pieces(
                     np.full(len(boards), next_piece_type, dtype=np.int64), self.device
@@ -380,8 +432,9 @@ class AfterstatePPOAgent:
                 if self.include_level_features
                 else None
             )
-            logits, values = self.net.score_both_from_features(feats, n_t, lvl_t)
-            return logits.cpu().numpy(), values.cpu().numpy()
+            with autocast_context(self.runtime):
+                logits, values, _ = self.net(b_t, n_t, lvl_t)
+            return logits.float().cpu().numpy(), values.float().cpu().numpy()
 
     def _score_expected_next_values(
         self, boards: np.ndarray, prev_piece_type: int, current_level: int = 0
@@ -392,7 +445,7 @@ class AfterstatePPOAgent:
             b_t = torch.from_numpy(boards[:, None, :, :]).to(
                 self.device, dtype=torch.float32
             )
-            feats = self.net.encode_boards(b_t)
+            b_t = format_board_tensor(b_t, self.runtime)
             lvl_t_1 = (
                 _level_features_tensor(
                     np.full(n_boards, current_level, dtype=np.int64), self.device
@@ -400,21 +453,24 @@ class AfterstatePPOAgent:
                 if self.include_level_features
                 else None
             )
-            if not self.include_next_piece:
-                return self.net.critic_from_features(feats, None, lvl_t_1).cpu().numpy()
-            feats_7 = feats.repeat(NUM_PIECE_TYPES, 1)
-            lvl_t_7 = (
-                lvl_t_1.repeat(NUM_PIECE_TYPES, 1) if lvl_t_1 is not None else None
-            )
-            piece_ids = torch.arange(
-                NUM_PIECE_TYPES, device=self.device, dtype=torch.int64
-            ).repeat_interleave(n_boards)
-            piece_oh = torch.nn.functional.one_hot(
-                piece_ids, num_classes=NUM_PIECE_TYPES
-            ).to(torch.float32)
-            vals = self.net.critic_from_features(feats_7, piece_oh, lvl_t_7).view(
-                NUM_PIECE_TYPES, n_boards
-            )
+            with autocast_context(self.runtime):
+                feats = self._raw_net.encode_boards(b_t)
+                if not self.include_next_piece:
+                    vals_1 = self._raw_net.critic_from_features(feats, None, lvl_t_1)
+                    return vals_1.float().cpu().numpy()
+                feats_7 = feats.repeat(NUM_PIECE_TYPES, 1)
+                lvl_t_7 = (
+                    lvl_t_1.repeat(NUM_PIECE_TYPES, 1) if lvl_t_1 is not None else None
+                )
+                piece_ids = torch.arange(
+                    NUM_PIECE_TYPES, device=self.device, dtype=torch.int64
+                ).repeat_interleave(n_boards)
+                piece_oh = torch.nn.functional.one_hot(
+                    piece_ids, num_classes=NUM_PIECE_TYPES
+                ).to(torch.float32)
+                vals = self._raw_net.critic_from_features(
+                    feats_7, piece_oh, lvl_t_7
+                ).view(NUM_PIECE_TYPES, n_boards)
             weights = torch.full(
                 (NUM_PIECE_TYPES, 1),
                 8.0 / 49.0,
@@ -422,7 +478,7 @@ class AfterstatePPOAgent:
                 dtype=torch.float32,
             )
             weights[prev_piece_type, 0] = 1.0 / 49.0
-            return (vals * weights).sum(dim=0).cpu().numpy()
+            return (vals.float() * weights).sum(dim=0).cpu().numpy()
 
     def select_placement(
         self,
@@ -431,12 +487,17 @@ class AfterstatePPOAgent:
         *,
         greedy: bool = False,
         current_level: int = 0,
+        cand_boards: np.ndarray | None = None,
     ) -> tuple[Placement, int, float, float, float]:
         """Select a placement and return `(placement, idx, log_prob, value_before, value_after)`."""
         if not placements:
             raise ValueError("Cannot select from empty placements list.")
 
-        boards = np.stack([p.board for p in placements], axis=0)
+        boards = (
+            cand_boards
+            if cand_boards is not None
+            else np.stack([p.board for p in placements], axis=0)
+        )
         logits_np, values_np = self._score_candidates(
             boards, next_piece_type, current_level=current_level
         )
@@ -468,6 +529,100 @@ class AfterstatePPOAgent:
             value_before,
             float(values_np[action_idx]),
         )
+
+    def select_placements_batch(
+        self,
+        boards_batch: list[np.ndarray],
+        lines_cleared_batch: list[np.ndarray],
+        next_piece_types: list[int],
+        *,
+        greedy: bool = False,
+        current_levels: list[int] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Score and sample placements across multiple environments in one forward pass.
+
+        Returns `(action_indices, log_probs, values_before, values_after)` with dtypes
+        `(int64, float32, float32, float32)` and shape `(N,)`.
+        """
+        n_envs = len(boards_batch)
+        if n_envs == 0:
+            return (
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.float32),
+                np.empty(0, dtype=np.float32),
+                np.empty(0, dtype=np.float32),
+            )
+        if len(lines_cleared_batch) != n_envs or len(next_piece_types) != n_envs:
+            raise ValueError(
+                "boards_batch, lines_cleared_batch, and next_piece_types must have the same length."
+            )
+        if current_levels is not None and len(current_levels) != n_envs:
+            raise ValueError("current_levels must match boards_batch length.")
+
+        counts = [len(b) for b in boards_batch]
+        if any(c == 0 for c in counts):
+            raise ValueError("Cannot select from empty placements batch entry.")
+
+        levels_list = [0] * n_envs if current_levels is None else current_levels
+        boards_flat = np.concatenate(boards_batch, axis=0)
+        counts_arr = np.asarray(counts, dtype=np.int64)
+        next_flat = np.repeat(np.asarray(next_piece_types, dtype=np.int64), counts_arr)
+        levels_flat = np.repeat(np.asarray(levels_list, dtype=np.int64), counts_arr)
+
+        with torch.no_grad():
+            b_t = torch.from_numpy(boards_flat[:, None, :, :]).to(
+                self.device, dtype=torch.float32
+            )
+            b_t = format_board_tensor(b_t, self.runtime)
+            n_t = (
+                _one_hot_pieces(next_flat, self.device)
+                if self.include_next_piece
+                else None
+            )
+            lvl_t = (
+                _level_features_tensor(levels_flat, self.device)
+                if self.include_level_features
+                else None
+            )
+            with autocast_context(self.runtime):
+                logits_t, values_t, _ = self.net(b_t, n_t, lvl_t)
+            logits_flat = logits_t.float().cpu().numpy()
+            values_flat = values_t.float().cpu().numpy()
+
+        action_indices = np.empty(n_envs, dtype=np.int64)
+        log_probs = np.empty(n_envs, dtype=np.float32)
+        values_before = np.empty(n_envs, dtype=np.float32)
+        values_after = np.empty(n_envs, dtype=np.float32)
+
+        offset = 0
+        for i, cnt in enumerate(counts):
+            end = offset + cnt
+            logits_i = logits_flat[offset:end]
+            values_i = values_flat[offset:end]
+            imm_i = self._immediate_rewards_from_lines(
+                lines_cleared_batch[i], level=int(levels_list[i])
+            )
+
+            shifted = logits_i - logits_i.max()
+            exp_l = np.exp(shifted)
+            probs = exp_l / exp_l.sum()
+            values_before[i] = float(np.sum(probs * (imm_i + self.gamma * values_i)))
+
+            if greedy:
+                action_idx = int(np.argmax(logits_i))
+                log_prob = float(np.log(max(probs[action_idx], 1e-12)))
+            else:
+                dist = Categorical(logits=torch.from_numpy(logits_i))
+                act_t = dist.sample()
+                action_idx = int(act_t.item())
+                log_prob = float(dist.log_prob(act_t).item())
+
+            action_indices[i] = action_idx
+            log_probs[i] = log_prob
+            values_after[i] = float(values_i[action_idx])
+            offset = end
+
+        return action_indices, log_probs, values_before, values_after
 
     def select_placement_2ply(
         self,
@@ -561,122 +716,199 @@ class AfterstatePPOAgent:
         return placements[best_idx]
 
     def update(
-        self, steps: list[RolloutStep], last_value: float = 0.0
+        self,
+        steps: list[RolloutStep] | list[list[RolloutStep]],
+        last_value: float | list[float] = 0.0,
     ) -> dict[str, float]:
-        """Run PPO epochs over a collected rollout of placement decisions."""
-        n = len(steps)
+        """Run PPO epochs over a single-env or multi-env collected rollout."""
+        if not steps:
+            return {}
+
+        if isinstance(steps[0], list):
+            trajectories = cast(list[list[RolloutStep]], steps)
+            if isinstance(last_value, list):
+                if len(last_value) != len(trajectories):
+                    raise ValueError(
+                        "last_value list length must match number of trajectories."
+                    )
+                last_values = [float(v) for v in last_value]
+            else:
+                last_values = [float(last_value)] * len(trajectories)
+        else:
+            trajectories = [cast(list[RolloutStep], steps)]
+            last_values = [
+                float(last_value[0])
+                if isinstance(last_value, list)
+                else float(last_value)
+            ]
+
+        flat_steps: list[RolloutStep] = []
+        adv_parts: list[np.ndarray] = []
+        ret_parts: list[np.ndarray] = []
+        for traj, lv in zip(trajectories, last_values, strict=True):
+            if not traj:
+                continue
+            adv_i, ret_i = compute_afterstate_gae(
+                traj,
+                gamma=self.gamma,
+                gae_lambda=self.gae_lambda,
+                last_value=lv,
+            )
+            flat_steps.extend(traj)
+            adv_parts.append(adv_i)
+            ret_parts.append(ret_i)
+
+        n = len(flat_steps)
         if n == 0:
             return {}
 
-        advantages, after_returns = compute_afterstate_gae(
-            steps,
-            gamma=self.gamma,
-            gae_lambda=self.gae_lambda,
-            last_value=last_value,
-        )
+        advantages = np.concatenate(adv_parts, axis=0)
+        after_returns = np.concatenate(ret_parts, axis=0)
         if n > 1:
             adv_std = float(advantages.std())
             advantages = (advantages - float(advantages.mean())) / (adv_std + 1e-8)
         else:
             advantages = np.zeros_like(advantages)
 
-        old_log_probs = np.array([s.old_log_prob for s in steps], dtype=np.float32)
-        dones = np.array([1.0 if s.done else 0.0 for s in steps], dtype=np.float32)
-        actions = np.array([s.action_idx for s in steps], dtype=np.int64)
+        # Upload rollout buffers ONCE as uint8/compact tensors (zero H2D inside epochs).
+        counts_np = np.array([len(s.cand_boards) for s in flat_steps], dtype=np.int64)
+        offsets_np = np.empty(n, dtype=np.int64)
+        offsets_np[0] = 0
+        if n > 1:
+            np.cumsum(counts_np[:-1], out=offsets_np[1:])
 
-        pg_losses: list[float] = []
-        v_losses: list[float] = []
-        entropies: list[float] = []
-        approx_kls: list[float] = []
-        clip_fracs: list[float] = []
-        grad_norms: list[float] = []
-        all_values: list[float] = []
+        all_boards_np = np.concatenate([s.cand_boards for s in flat_steps], axis=0)
+        all_boards_t = torch.from_numpy(all_boards_np).to(
+            self.device, dtype=torch.uint8
+        )
+        counts_t = torch.from_numpy(counts_np).to(self.device)
+        offsets_t = torch.from_numpy(offsets_np).to(self.device)
 
-        indices = np.arange(n)
+        step_next_oh_t = (
+            _one_hot_pieces(
+                np.array([s.next_piece for s in flat_steps], dtype=np.int64),
+                self.device,
+            )
+            if self.include_next_piece
+            else None
+        )
+        step_lvl_t = (
+            _level_features_tensor(
+                np.array([s.level for s in flat_steps], dtype=np.int64),
+                self.device,
+            )
+            if self.include_level_features
+            else None
+        )
+
+        old_log_probs_np = np.array(
+            [s.old_log_prob for s in flat_steps], dtype=np.float32
+        )
+        dones_np = np.array(
+            [1.0 if s.done else 0.0 for s in flat_steps], dtype=np.float32
+        )
+        actions_np = np.array([s.action_idx for s in flat_steps], dtype=np.int64)
+
+        old_log_probs_t = torch.from_numpy(old_log_probs_np).to(self.device)
+        advantages_t = torch.from_numpy(advantages).to(self.device)
+        after_returns_t = torch.from_numpy(after_returns).to(self.device)
+        non_term_t = torch.from_numpy(1.0 - dones_np).to(self.device)
+        actions_t = torch.from_numpy(actions_np).to(self.device)
+
+        pg_loss_sum = torch.zeros((), device=self.device, dtype=torch.float32)
+        v_loss_sum = torch.zeros((), device=self.device, dtype=torch.float32)
+        ent_sum = torch.zeros((), device=self.device, dtype=torch.float32)
+        kl_sum = torch.zeros((), device=self.device, dtype=torch.float32)
+        clip_sum = torch.zeros((), device=self.device, dtype=torch.float32)
+        gn_sum = torch.zeros((), device=self.device, dtype=torch.float32)
+        val_sum = torch.zeros((), device=self.device, dtype=torch.float32)
+        num_mb = 0
+
+        hl_edges = (
+            self._raw_net.get_buffer("hl_edges").float()
+            if self.critic_mode == "hl_gauss"
+            else None
+        )
+
+        indices = np.arange(n, dtype=np.int64)
         for _ in range(self.update_epochs):
             np.random.shuffle(indices)
+            indices_t = torch.from_numpy(indices).to(self.device)
             for start in range(0, n, self.minibatch_size):
-                mb_idx = indices[start : start + self.minibatch_size]
-                if len(mb_idx) == 0:
+                end = min(start + self.minibatch_size, n)
+                mb_len = end - start
+                if mb_len == 0:
                     continue
 
-                # Flatten all candidate boards in this minibatch for a single GPU forward pass.
-                counts = [len(steps[int(i)].cand_boards) for i in mb_idx]
-                boards_flat = np.concatenate(
-                    [steps[int(i)].cand_boards for i in mb_idx], axis=0
-                )
-                next_flat = np.concatenate(
-                    [
-                        np.full(
-                            len(steps[int(i)].cand_boards),
-                            steps[int(i)].next_piece,
-                            dtype=np.int64,
-                        )
-                        for i in mb_idx
-                    ],
-                    axis=0,
-                )
+                mb_idx_np = indices[start:end]
+                mb_idx_t = indices_t[start:end]
+                mb_counts_np = counts_np[mb_idx_np]
+                k_max = int(mb_counts_np.max())
+                mb_total_k = int(mb_counts_np.sum())
 
-                b_t = torch.from_numpy(boards_flat[:, None, :, :]).to(
-                    self.device, dtype=torch.float32
+                mb_counts_t = counts_t[mb_idx_t]
+                mb_src_offsets_t = offsets_t[mb_idx_t]
+                mb_dst_offsets_t = torch.cumsum(mb_counts_t, dim=0) - mb_counts_t
+
+                step_ids = torch.repeat_interleave(
+                    torch.arange(mb_len, device=self.device, dtype=torch.int64),
+                    mb_counts_t,
+                    output_size=mb_total_k,
                 )
+                slot_ids = (
+                    torch.arange(mb_total_k, device=self.device, dtype=torch.int64)
+                    - mb_dst_offsets_t[step_ids]
+                )
+                flat_gather_idx = mb_src_offsets_t[step_ids] + slot_ids
+
+                # Gather ONLY active candidate boards (zero padding before Conv2d).
+                b_t = all_boards_t[flat_gather_idx].unsqueeze(1).to(dtype=torch.float32)
+                b_t = format_board_tensor(b_t, self.runtime)
                 n_t = (
-                    _one_hot_pieces(next_flat, self.device)
-                    if self.include_next_piece
+                    step_next_oh_t[mb_idx_t][step_ids]
+                    if step_next_oh_t is not None
                     else None
                 )
                 lvl_t = (
-                    _level_features_tensor(
-                        np.concatenate(
-                            [
-                                np.full(
-                                    len(steps[int(i)].cand_boards),
-                                    steps[int(i)].level,
-                                    dtype=np.int64,
-                                )
-                                for i in mb_idx
-                            ],
-                            axis=0,
-                        ),
-                        self.device,
-                    )
-                    if self.include_level_features
-                    else None
-                )
-                feats = self.net.encode_boards(b_t)
-                logits_flat, vals_flat, raw_v_flat = (
-                    self.net.score_both_raw_from_features(feats, n_t, lvl_t)
+                    step_lvl_t[mb_idx_t][step_ids] if step_lvl_t is not None else None
                 )
 
-                # Compute per-step log_prob, entropy, and chosen-afterstate value.
-                new_log_probs_l = []
-                ent_l = []
-                chosen_vals_l = []
-                chosen_raw_v_l = []
-                offset = 0
-                for local_k, idx in enumerate(mb_idx):
-                    cnt = counts[local_k]
-                    l_i = logits_flat[offset : offset + cnt]
-                    v_i = vals_flat[offset : offset + cnt]
-                    rv_i = raw_v_flat[offset : offset + cnt]
-                    a_i = int(actions[int(idx)])
-                    log_probs_i = torch.log_softmax(l_i, dim=0)
-                    probs_i = torch.exp(log_probs_i)
-                    new_log_probs_l.append(log_probs_i[a_i])
-                    ent_l.append(-(probs_i * log_probs_i).sum())
-                    chosen_vals_l.append(v_i[a_i])
-                    chosen_raw_v_l.append(rv_i[a_i])
-                    offset += cnt
+                with autocast_context(self.runtime):
+                    logits_flat, vals_flat, raw_v_flat = self.net(b_t, n_t, lvl_t)
 
-                new_lp = torch.stack(new_log_probs_l)
-                ent = torch.stack(ent_l)
-                chosen_v = torch.stack(chosen_vals_l)
-                chosen_raw_v = torch.stack(chosen_raw_v_l)
+                # Keep scatter, log_softmax, entropy, HL-Gauss, and PPO math in float32.
+                logits_flat = logits_flat.float()
+                vals_flat = vals_flat.float()
+                raw_v_flat = raw_v_flat.float()
 
-                old_lp = torch.from_numpy(old_log_probs[mb_idx]).to(self.device)
-                adv_t = torch.from_numpy(advantages[mb_idx]).to(self.device)
-                ret_t = torch.from_numpy(after_returns[mb_idx]).to(self.device)
-                non_term = torch.from_numpy(1.0 - dones[mb_idx]).to(self.device)
+                padded_logits = torch.full(
+                    (mb_len, k_max),
+                    float("-inf"),
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+                padded_logits[step_ids, slot_ids] = logits_flat
+                valid_mask = torch.arange(
+                    k_max, device=self.device, dtype=torch.int64
+                ).unsqueeze(0) < mb_counts_t.unsqueeze(1)
+
+                log_probs = F.log_softmax(padded_logits, dim=1)
+                probs = torch.exp(log_probs)
+                mb_actions_t = actions_t[mb_idx_t]
+                row_arange = torch.arange(mb_len, device=self.device, dtype=torch.int64)
+                new_lp = log_probs[row_arange, mb_actions_t]
+                safe_log_probs = log_probs.where(valid_mask, 0.0)
+                safe_probs = probs.where(valid_mask, 0.0)
+                ent = -(safe_probs * safe_log_probs).sum(dim=1)
+
+                chosen_flat_idx = mb_dst_offsets_t + mb_actions_t
+                chosen_v = vals_flat[chosen_flat_idx]
+                chosen_raw_v = raw_v_flat[chosen_flat_idx]
+
+                old_lp = old_log_probs_t[mb_idx_t]
+                adv_t = advantages_t[mb_idx_t]
+                ret_t = after_returns_t[mb_idx_t]
+                non_term = non_term_t[mb_idx_t]
 
                 log_ratio = new_lp - old_lp
                 ratio = torch.exp(log_ratio)
@@ -688,54 +920,58 @@ class AfterstatePPOAgent:
                 pg_loss = torch.max(pg1, pg2).mean()
 
                 # Only supervise critic on non-terminal afterstates (terminal step ended episode).
-                if float(non_term.sum().item()) > 0.0:
+                if bool(np.any(dones_np[mb_idx_np] < 0.5)):
                     mask = non_term > 0.5
                     if self.critic_mode == "hl_gauss":
-                        edges = self.net.get_buffer("hl_edges")
+                        assert hl_edges is not None
                         tgt_probs = hl_gauss_targets(
-                            ret_t[mask], edges, self.net.hl_sigma
+                            ret_t[mask], hl_edges, self._raw_net.hl_sigma
                         )
                         log_q = F.log_softmax(chosen_raw_v[mask], dim=-1)
                         v_loss = -(tgt_probs * log_q).sum(dim=-1).mean()
                     else:
                         v_loss = self.vf_loss_fn(chosen_v[mask], ret_t[mask])
                 else:
-                    v_loss = torch.zeros((), device=self.device)
+                    v_loss = torch.zeros((), device=self.device, dtype=torch.float32)
 
                 ent_loss = ent.mean()
                 loss = pg_loss + self.vf_coef * v_loss - self.ent_coef * ent_loss
 
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                gn = nn.utils.clip_grad_norm_(self.net.parameters(), self.max_grad_norm)
+                gn = nn.utils.clip_grad_norm_(
+                    self._raw_net.parameters(), self.max_grad_norm
+                )
                 self.optimizer.step()
 
                 with torch.no_grad():
                     approx_kl = ((ratio - 1.0) - log_ratio).mean()
                     clip_frac = ((ratio - 1.0).abs() > self.clip_coef).float().mean()
-                    pg_losses.append(float(pg_loss.item()))
-                    v_losses.append(float(v_loss.item()))
-                    entropies.append(float(ent_loss.item()))
-                    approx_kls.append(float(approx_kl.item()))
-                    clip_fracs.append(float(clip_frac.item()))
-                    grad_norms.append(float(gn.item()))
-                    all_values.append(float(chosen_v.mean().item()))
+                    pg_loss_sum += pg_loss.detach()
+                    v_loss_sum += v_loss.detach()
+                    ent_sum += ent_loss.detach()
+                    kl_sum += approx_kl
+                    clip_sum += clip_frac
+                    gn_sum += gn.detach().float()
+                    val_sum += chosen_v.detach().mean()
+                    num_mb += 1
 
         self.num_updates += 1
+        denom = float(max(num_mb, 1))
         stats = {
             "update": float(self.num_updates),
-            "pg_loss": float(np.mean(pg_losses)),
-            "v_loss": float(np.mean(v_losses)),
-            "entropy": float(np.mean(entropies)),
-            "kl": float(np.mean(approx_kls)),
-            "clipfrac": float(np.mean(clip_fracs)),
-            "grad_norm": float(np.mean(grad_norms)),
-            "mean_v": float(np.mean(all_values)),
-            "mean_ret": float(np.mean(after_returns[dones < 0.5]))
-            if np.any(dones < 0.5)
+            "pg_loss": float(pg_loss_sum.item()) / denom,
+            "v_loss": float(v_loss_sum.item()) / denom,
+            "entropy": float(ent_sum.item()) / denom,
+            "kl": float(kl_sum.item()) / denom,
+            "clipfrac": float(clip_sum.item()) / denom,
+            "grad_norm": float(gn_sum.item()) / denom,
+            "mean_v": float(val_sum.item()) / denom,
+            "mean_ret": float(np.mean(after_returns[dones_np < 0.5]))
+            if np.any(dones_np < 0.5)
             else 0.0,
-            "max_ret": float(np.max(after_returns[dones < 0.5]))
-            if np.any(dones < 0.5)
+            "max_ret": float(np.max(after_returns[dones_np < 0.5]))
+            if np.any(dones_np < 0.5)
             else 0.0,
         }
         self.last_stats = stats
@@ -762,7 +998,7 @@ class AfterstatePPOAgent:
             cfg["hl_v_min"] = self.hl_v_min
             cfg["hl_v_max"] = self.hl_v_max
         payload = {
-            "net": self.net.state_dict(),
+            "net": self._raw_net.state_dict(),
             "num_updates": self.num_updates,
             "config": cfg,
             "metadata": metadata or {},
@@ -793,7 +1029,7 @@ class AfterstatePPOAgent:
             expected["hl_v_min"] = self.hl_v_min
             expected["hl_v_max"] = self.hl_v_max
         validate_checkpoint_config(payload, expected)
-        self.net.load_state_dict(payload["net"])
+        self._raw_net.load_state_dict(payload["net"])
         if load_optimizer and "optimizer" in payload:
             self.optimizer.load_state_dict(payload["optimizer"])
         num_upd = payload.get("num_updates", 0)

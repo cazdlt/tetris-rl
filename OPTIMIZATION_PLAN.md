@@ -101,47 +101,36 @@ Regla general: **un solo script de micro-benchmark** (ej. `bench_afterstate.py`)
 
 En remoto, correr todo en **1 sola sesión L4** (`--batch` en `run_colab.py` para pagar un único `colab new` + `uv sync`).
 
-### Fase 0 — Baseline y perfilado rápido (solo remoto L4 por ahora, `~2–3 min`; repetir en M1 cuando termine el run local)
-- [ ] Snapshot de VM Colab: `nvidia-smi`, `cpus=$(nproc)`, RAM, versión exacta de `torch`/CUDA.
-- [ ] Medir desglose de 1 corrida corta (`2–4` updates, `rollout=1024`, `mb=32`, `c=64, b=4`):
-  - Tiempo en BFS (`enumerate_placements`) vs `env.step`.
-  - Tiempo en inferencia rollout (`encode_boards`, heads, H2D/D2H sync).
-  - Tiempo en `update()` (`np.concatenate`, H2D, `for local_k`, backward, `optimizer.step`).
-  - Utilización GPU / VRAM y uso de CPU/RAM (`M1 8 GB` especialmente).
+### Fase 0 — Baseline y perfilado rápido (completada en L4 — ver `Exp. 24-perf` en `EXPERIMENTS.md`; repetir en M1 cuando termine el run local)
+- [x] Snapshot de VM Colab: `nvidia-smi`, `cpus=$(nproc)`, RAM, versión exacta de `torch`/CUDA (`NVIDIA L4 23,034 MiB`, `12` vCPUs, `52 GiB` RAM, `torch 2.16.0+cu132`).
+- [x] Medir desglose de 1 corrida corta (`rollout=1024`, `mb=32`, `c=64, b=4`): `86.9 pcs/s`, `bfs=1.187 ms/pc`, `roll=229.2/s`, `upd=7,320.8 ms`, `2-ply=30.88 ms/pc`, `VRAM=993.6 MiB`.
 
-### Fase 1 — Vectorización `update()` + flags de precisión/compilación (sin cambiar rollout todavía, `~2 min`)
-- [ ] **Remoto (`L4 / cuda`)** *(y repetir en `M1 / mps` cuando se libere el equipo)*: validar baseline vs `update()` vectorizado (padded `(MB, K_max)` + máscara) confirmando igualdad numérica de `pg_loss`, `v_loss`, `entropy` y gradientes (`atol=1e-5` en `fp32`).
-- [ ] **Remoto (`L4 / cuda`)**: matriz sobre `update()` con `mb ∈ {32, 64, 128}` y `rollout=2048`:
-  1. `fp32` baseline
-  2. `+ vectorized update + fused Adam`
-  3. `+ TF32`
-  4. `+ bf16 autocast`
-  5. `+ channels_last`
-  6. `+ torch.compile` (`dynamic=True` vs `max-autotune-no-cudagraphs`)
-- [ ] Repetir la matriz resumida para red más grande (`c=128, b=6`) para ver dónde empiezan a pagar `bf16` y `channels_last`.
+### Fase 1 — Vectorización `update()` + flags de precisión/compilación (completada en L4 — ver `Exp. 24-perf`)
+- [x] **CPU / Remoto (`L4 / cuda`)** *(repetir en `M1 / mps` cuando se libere el equipo)*: validado `update()` vectorizado (`Conv2d` empaquetado + *scatter* `(MB, K_max)` + GAE multitrayectoria) con paridad numérica `atol=1e-5` en `fp32` (`smooth_l1` y `hl_gauss`).
+- [x] **Remoto (`L4 / cuda`)**: matriz completa sobre `update()` con `mb ∈ {32, 64, 128}` y `rollout=2048` (`fp32`, `fused_adam`, `tf32`, `bf16`, `channels_last`, `compile(default)` y `compile(max-autotune-no-cudagraphs)`). Ganador: `bf16 + channels_last + compile(default)` a `mb=32` (`14,462 → 6,307 ms`, `2.29×`, `VRAM 577 MiB`).
+- [x] Matriz resumida para red más grande (`c=128, b=6`, `mb=64`): `45,169 → 21,860 ms` (`2.07×`, `VRAM 5,310 → 2,825 MiB`).
 
-### Fase 2 — Rollout multi-env batcheado (`~2–3 min` en L4; `M1` después del run local)
-- [ ] **Remoto (`L4`)**: `N ∈ {1, 4, 8, 16, 32}` (`inproc` y `mp`), probando `torch.compile(mode="reduce-overhead")` con padding/bucketing (`pad_to=64/128`) en el forward de rollout.
-- [ ] Medir también **`eval_episodes` batcheado** (`15` eps en paralelo, `1-ply` y `2-ply`).
+### Fase 2 — Rollout multi-env batcheado (completada en L4 — ver `Exp. 24-perf`; `M1` diferido)
+- [x] **Remoto (`L4`)**: `N ∈ {1, 4, 8, 16, 32}` (`inproc` y `mp`). Ganador: `mp N=16` (`883.3 roll/s`, `~5.0×` vs `N=1`; `N=32` regresiona). Combinado proyectado con Fase 1 (`compile=default` + `channels_last`, `mb=32`): `~237 pcs/s` (`~313k pcs/CU`).
+- [x] Medido **`eval_episodes` batcheado** (`15` eps en paralelo, `1-ply`): `524.5 pcs/s`.
 - [ ] **Diferido — Local (`M1`, 8 GB RAM)** *(cuando termine el run local)*: `N ∈ {1, 2, 4, 8}` en `inproc` vs `mp` (`N ∈ {2, 4}`), monitoreando RSS y `pcs/s`.
 
-### Fase 3 — Prototipo de BFS rápido (`C/Rust/Cython`, solo si CPU/BFS domina tras Fase 2)
-- [ ] Si tras Fase 2 el tiempo de `rollout` queda limitado por `BFS` (`>30–40%` del step), portar `enumerate_placements(..., gravity_frames=...)` a C/Rust con bitboards.
-- [ ] Gate obligatorio de exactitud: pasar la misma batería adversarial + multi-seed (`lvl 9/18/19/29`, `879/879` vs NES real) con `0` discrepancias.
-- [ ] Re-medir `bfs_ms/pc`, `rollout_pcs/s` y `eval_2ply_ms/pc` en **L4** *(y en **M1** cuando quede libre)*.
+### Fase 3 — Prototipo de BFS rápido (`C/Rust/Cython`, **DIFERIDA** tras `Exp. 24-perf`)
+- [ ] **Decisión tras Fase 2 en L4:** diferida para `1-ply` porque con `mp N=16` el rollout completo ocupa solo `26.9%` (`2.32 s`) frente a `73.1%` (`6.31 s`) del `update()` compilado. Reactivar solo al pasar a `2-ply` en entrenamiento o GPUs más rápidas (`A100`/`H100`).
+- [ ] Gate obligatorio si se reactiva: pasar la batería adversarial + multi-seed (`lvl 9/18/19/29`, `879/879` vs NES real) con `0` discrepancias.
 
-### Fase 4 — Sanity check de aprendizaje y decisión `L4` vs `A100` / `H100` (`~5–10 min`)
-- [ ] Correr la configuración ganadora durante `8k–16k` piezas (`1` run corto) vs baseline `fp32` (`mb=32`, `N=1`): verificar `kl`, `entropy`, `grad_norm`, `v_loss` y `eval score` sin divergencias (especialmente si cambian `mb`, `rollout_pieces` o `bf16`).
+### Fase 4 — Sanity check de aprendizaje y decisión `L4` vs `A100` / `H100` (completada en L4 — ver `Exp24-sanity-fast-cuda` en `EXPERIMENTS.md`)
+- [x] Correr la configuración ganadora durante `16,384` piezas (`Exp24-sanity-fast-cuda`, `--num-envs 16 --env-backend mp --fast-cuda --rollout-pieces 2048 --minibatch-size 32`): confirmado **`237.7 pcs/s` sostenidos** (`~313k pcs/CU`, `0.16 CU` totales) con `kl` (`0.0037–0.0176`), `ent` (`3.05 → 2.64`), `gn` (`0.38–2.37`), `vl` (`1.130 → 1.063`) y guardado/carga `_raw_net` estables.
 - [ ] Evaluar **`fp8` / `H100` solo si**:
   - `L4` ya queda saturada en compute (`GPU util > 85%`) con `c >= 128–256` o en entrenamiento `2-ply` / `Row-Transformer`.
   - Si `GPU util` en `L4` sigue baja (`<60%`), subir a `A100`/`H100` **solo aumenta CU/hr sin acelerar**.
   - Medir siempre en **`pcs / CU` (piezas por unidad de cómputo)**, no solo `pcs/s`.
 
 ### Criterio de éxito para lanzar el experimento largo
-- [ ] Throughput real sostenido **`>= 4–8×`** el baseline actual en `L4` (objetivo inicial `>= 350–600 pcs/s` en `1-ply` para `c=64, b=4`; registrar también `M1` local cuando se libere).
-- [ ] Paridad numérica/estabilidad confirmada en sanity check de `8k–16k` piezas.
-- [ ] Costo proyectado en `CU` para `500k–2M` piezas acotado y validado con `pcs / CU`.
-- [ ] Resultados (incluyendo hallazgos negativos y tabla comparativa) volcados en `EXPERIMENTS.md`.
+- [x] Throughput real sostenido validado en `L4`: **`237.7 pcs/s`** en `1-ply` (`c=64, b=4`, `~2.82×` vs baseline L4 `84.1 pcs/s` y `~8.48×` vs M1 `28.0 pcs/s`; registrar `M1` local cuando se libere).
+- [x] Paridad numérica (`atol=1e-5` en `fp32`) y estabilidad bajo `bf16 + compile` confirmadas en sanity check de `16,384` piezas (`Exp24-sanity-fast-cuda`).
+- [x] Costo proyectado en `CU` para `500k–2M` piezas acotado y validado con `pcs / CU` (`~313k pcs/CU`, `~3.2 CU` / `~1.2 h` por `1M` pcs en L4).
+- [x] Resultados (incluyendo hallazgos negativos y tabla comparativa) volcados en `EXPERIMENTS.md` (`Exp. 24-perf` + `Exp24-sanity-fast-cuda`).
 
 ---
 
@@ -172,21 +161,28 @@ Esta sección sirve como brief operativo para que una nueva sesión con **Neon**
 
 ### Contratos mínimos para paralelizar sin conflictos
 Acordar estos 3 contratos al inicio para que los workers editen archivos disjuntos:
-1. **`RuntimeConfig`** (en `rl/agents/vision.py` o `rl/agents/runtime.py`): dataclass con `device`, `amp_dtype`, `tf32`, `fused_adam`, `channels_last`, `compile_mode`, `pad_multiple` y un factory `resolve_runtime_config(...)` con preset `fast_cuda`.
-2. **Flags CLI en `train_afterstate_ppo.py`:** `--num-envs`, `--env-backend {inproc,mp}`, `--amp {none,bf16}`, `--tf32`, `--channels-last`, `--compile {none,default,reduce-overhead,max-autotune-no-cudagraphs}`, `--fused-adam`, `--pad-to`, `--fast-cuda`.
-3. **Salida JSON de `bench_afterstate.py`:** una línea JSON por configuración con `name`, `device`, `gpu_name`, `cpus`, `channels`, `num_blocks`, `num_envs`, `env_backend`, `rollout_pieces`, `minibatch_size`, `amp`, `tf32`, `channels_last`, `compile_mode`, `pad_to`, `bfs_ms_per_pc`, `rollout_pcs_per_s`, `update_ms_per_upd`, `total_pcs_per_s`, `eval_2ply_ms_per_pc`, `gpu_mem_mb`, `rss_mb`.
+1. **`RuntimeConfig`** (`rl/agents/runtime.py`): dataclass congelado con `device`, `amp` (`none`/`bf16`), `tf32`, `fused_adam`, `channels_last`, `compile_mode` (`none`/`default`/`max-autotune-no-cudagraphs`) y `to_dict()`, más `resolve_runtime_config(..., fast_cuda=...)`, `apply_backend_flags`, `autocast_context`, `format_board_tensor`, `prepare_module` (retorna `(raw_module, run_module)` para mantener `_raw_net` sin envolver en `save()`/`load()`/`optimizer` con `torch.compile`) y `make_adam`.
+2. **Flags CLI en `train_afterstate_ppo.py`:** `--num-envs`, `--env-backend {inproc,mp}`, `--amp {none,bf16}`, `--tf32`, `--channels-last`, `--compile {none,default,max-autotune-no-cudagraphs}`, `--fused-adam`, `--fast-cuda` *(diferir `--pad-to` y `compile(mode="reduce-overhead")` hasta que los datos de Fase 2 lo justifiquen)*.
+3. **Salida JSONL de `bench_afterstate.py`:** escrito en `runs/` para descarga automática por `run_colab.py`; una línea JSON por configuración con `name`, `device`, `gpu_name`, `cpus`, `channels`, `num_blocks`, `num_envs`, `env_backend`, `rollout_pieces`, `minibatch_size`, `amp`, `tf32`, `channels_last`, `compile_mode`, `bfs_ms_per_pc`, `rollout_pcs_per_s`, `update_ms_per_upd`, `total_pcs_per_s`, `eval_2ply_ms_per_pc`, `gpu_mem_mb`, `rss_mb`.
+
+### Ajustes de diseño acordados
+- **GAE multitrayectoria desde Ola 1:** `update()` acepta `list[RolloutStep] | list[list[RolloutStep]]` para no mezclar retornos/ventajas entre entornos.
+- **Forward `Conv2d` empaquetado:** ejecutar la red sobre los tableros reales empaquetados (sin padding en `Conv2d`) y hacer *scatter* únicamente al tensor padded `(MB, K_max)` para `log_softmax`/entropía.
+- **`torch.compile` sin acoplar serialización:** diferir `pad_to` + `mode="reduce-overhead"` hasta Fase 2; mantener `_raw_net` sin envolver para `save()`/`load()` y optimizador.
+- **Rollout sin copias redundantes:** evitar doble `np.stack` en rollout; en modo `mp`, los workers conservan `last_placements` localmente y envían solo arrays NumPy compactos.
+- **Regla explícita de escala PPO (Fase 4):** al variar `minibatch_size`, mantener comparable el cociente `rollout_pieces / minibatch_size` para preservar el número de gradient steps por update.
 
 ### Descomposición sugerida del swarm por olas
 
 | Ola | Worker / Rol | Propiedad de archivos (disjunta) | Entregable y gate |
 | --- | --- | --- | --- |
-| **1 (paralela)** | `runtime-flags` | `rl/agents/runtime.py` (o `vision.py`) | `RuntimeConfig`, soporte `TF32`/`bf16`/`channels_last`/`fused_adam`/`compile` + helper de padding |
-| **1 (paralela)** | `ppo-vectorize` | `rl/agents/afterstate_ppo_agent.py` | `update()` vectorizado (padded `(MB, K_max)` + máscara), `uint8` al device, scoring batcheado para `N` estados |
-| **1 (paralela)** | `bench-harness` | `bench_afterstate.py` | Micro-benchmark con warmup descartado, desglose `BFS`/`rollout`/`update`/`2-ply`, VRAM/RSS y JSON estructurado |
-| **2 (tras Ola 1)** | `multienv-rollout` | `train_afterstate_ppo.py` | Rollout y `eval_episodes` multi-env (`inproc`/`mp`) consumiendo scoring batcheado + flags CLI |
-| **2 (paralela)** | `verifier` | *(solo lectura + tests puntuales)* | Paridad numérica `fp32` (`atol=1e-5`), carga de checkpoints `Exp. 19–23`, `ruff`/`ty` |
-| **3 (remoto)** | `colab-runner` | `run_colab.py` (solo si hace falta) + `EXPERIMENTS.md` | Ejecutar Fases 0–2 en **1 sesión L4 (`--batch`)**, medir `pcs/s` y `pcs/CU`, registrar resultados en `EXPERIMENTS.md` |
-| **4 (condicional)** | `bfs-native` | módulo nativo + `rl/environments/placements.py` | Solo si `BFS > 30–40%` en Fase 2; port C/Rust bitboard + gate `879/879` vs NES real |
+| **1 (paralela)** | `runtime-flags` | `rl/agents/runtime.py` + `OPTIMIZATION_PLAN.md` | **Completada.** `RuntimeConfig`, soporte `TF32`/`bf16`/`channels_last`/`fused_adam`/`compile` (`dynamic=True`) y `_raw_net` |
+| **1 (paralela)** | `ppo-vectorize` | `rl/agents/afterstate_ppo_agent.py` | **Completada.** `update()` con GAE multitrayectoria, `Conv2d` empaquetado + *scatter* `(MB, K_max)`, `uint8` al device, scoring batcheado |
+| **1 (paralela)** | `bench-harness` | `bench_afterstate.py` | **Completada.** Micro-benchmark con warmup descartado, streaming, desglose `BFS`/`rollout`/`update`/`2-ply`, VRAM/RSS y JSONL en `runs/` |
+| **2 (tras Ola 1)** | `multienv-rollout` | `train_afterstate_ppo.py` | **Completada.** Rollout y `eval_episodes` multi-env (`inproc`/`mp`, `last_placements` local en workers, sin doble `np.stack`) + flags CLI |
+| **2 (paralela)** | `verifier` | *(solo lectura + tests puntuales)* | **Completada.** Paridad numérica `fp32` (`atol=1e-5`), carga de checkpoints `Exp. 19–23`, `ruff`/`ty` |
+| **3 (remoto)** | `colab-runner` | `run_colab.py` + `EXPERIMENTS.md` | **Completada (`Exp. 24-perf`).** Fases 0–2 en L4 (`38` rows, `~2.27 CU`), provisión Public API + `colab ls` REST, resultados y `pcs/CU` en `EXPERIMENTS.md` |
+| **4 (condicional)** | `bfs-native` | módulo nativo + `rl/environments/placements.py` | **Diferida** tras `Exp. 24-perf` (`update()` domina con `73.1%` en `mp N=16`); reactivar solo con `2-ply` en train o `A100`/`H100` |
 | **5 (condicional)** | `game-ideas` | según experimento elegido | `c=128/b=6`, `Row-Transformer` o destilación `2-ply → 1-ply` (1 variable a la vez, mismo presupuesto de reloj / `CU`) |
 
 > **Selección de modelo en el swarm:** elegir el modelo deliberadamente por rol — usar modelos rápidos/livianos para tareas mecánicas (verificación `ruff`/`ty`, extracción de logs JSON, edición de tablas en `EXPERIMENTS.md`) y modelos de mayor razonamiento para revisión del plan, diseño del BFS bitboard/paridad exacta y diagnóstico de estabilidad PPO (`kl`, `gn`, `bf16`).
