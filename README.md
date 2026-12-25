@@ -30,7 +30,7 @@ De `0` líneas en control puro frame-a-frame a **`398` líneas (`lvl 18`, 2-ply)
 ## Arquitectura del repositorio
 
 ```text
-├── main.py                    # CLI para DeepQAgent (DQN / Double DQN)
+├── train_dqn.py               # CLI para DeepQAgent (DQN / Double DQN)
 ├── train_ppo.py               # CLI para PPOAgent vectorizado (píxeles)
 ├── train_afterstate.py        # CLI para AfterstateAgent (Q-learning de afterstates)
 ├── train_afterstate_ppo.py    # CLI para AfterstatePPOAgent (actor-crítico sobre afterstates)
@@ -82,7 +82,7 @@ uv run python train_afterstate.py --sim --level 9 --episodes 1000 --two-ply-test
 uv run python train_ppo.py --num-envs 8 --reward-mode survival_v3 --tap-release
 
 # Deep Q-Network sobre píxeles
-uv run python main.py --arch dueling --reward-mode survival_v3 --num-envs 1
+uv run python train_dqn.py --arch dueling --reward-mode survival_v3 --num-envs 1
 ```
 
 ### Ejecución remota en Google Colab (GPU L4)
