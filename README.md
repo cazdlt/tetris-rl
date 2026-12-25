@@ -10,22 +10,22 @@ De `0` líneas en control puro frame-a-frame a **`398` líneas (`lvl 18`, 2-ply)
 
 | Exp | Enfoque | Nivel | Evaluación en NES real (greedy) |
 | ---: | --- | :---: | --- |
-| 1–6 | `DQN` (`Nature` / `Dueling` / `IMPALA`, píxeles) | 9 / 18 | `0` líneas en test (explotaba *reward hacking* del pilar central) |
+| 1–6 | `DQN` (`Nature` / `Dueling` / `IMPALA`, píxeles) | 9 / 18 | `0` líneas en test (*reward hacking* del pilar central) |
+| 7–10 | `DQN` / `PPO Nature` (`survival_v3`/`v4`, `e=8`) | 9 | `0` líneas en test (`1–2` en train) |
 | 11 | `PPO Nature` (`stack=4`, ROI, `survival_v3`, `tap_release`) | 9 | `14` líneas en train (`512k` pasos), `0` en test greedy |
-| 14 | `Afterstate CNN` (`20×10`, BFS con *tucks/spins*) | 9 | `2.2` líneas/ep (`max=4`, `1-ply`) |
+| 14–15 | `Afterstate CNN` (`20×10`, BFS *tucks/spins*; `15` en `--sim`) | 9 | `2.2` / `2.1` líneas/ep (`max=4` / `3`, `1-ply`) |
 | 16 | `Afterstate ResNet-KataGo` (`--sim`, reward `nes`, Polyak) | 9 | `4.40` (`1-ply`) · **`10.90`** (`2-ply`, `max=21`) líneas/ep |
+| 17–18 | `Afterstate ResNet` (ablación `TD(n)` y `c=64`, `lw=2.0`) | 9 | `5.40` (`1-ply`) · `14.27` (`2-ply`) líneas/ep |
 | 19–20 | `AfterstatePPO ResNet` (`nes`, `123k` pcs) | 9 | `82.67` (`1-ply`) · **`196.07`** (`2-ply`, `15/15` trunc.) líneas/ep |
 | 21 | `AfterstatePPO ResNet` (`HL-Gauss 61`, `max_pieces=1000`) | 18 | `78.07` (`1-ply`) · **`398.0`** (`2-ply`, `5/5` llegan a `lvl 45`) líneas/ep |
 | 22 | `AfterstatePPO ResNet` (`nes_score`, `HL-Gauss 101`) | 18 | `72k` pts / `54.3` líneas (`1-ply`) · `185k` pts / `193.0` líneas (`2-ply`) |
 | 23 | `AfterstatePPO ResNet` (`level-features`, mix `lvl 18`+`29`, BFS 30 Hz exacto) | 18 / 29 | `lvl 18`: `65k` pts (`1-ply`) · `164k` pts / `172.6` líneas (`2-ply`)<br>`lvl 29` *killscreen*: `24.7k` pts / `17.6` líneas (`max=48`, `1-ply`) |
 
-### Por qué pasamos de píxeles a *afterstates*
-
-En control puro frame-a-frame (Exp. 3–6), la arquitectura con mejor retorno (`IMPALA`) no ganaba por jugar mejor Tetris, sino por presionar `NOOP`/`B` (`84–87%`) y apilar un pilar vertical central para evitar huecos y minimizar penalizaciones de tablero:
-
-![Comparación de tableros Exp 3-6 mostrando el pilar vertical de IMPALA frente al reparto horizontal de Dueling](assets/checkpoints_comparison.png)
-
-Reemplazar el espacio de acciones de `~60` decisiones/pieza por el conjunto exacto de colocaciones alcanzables (incluyendo *tucks* y *spins* bajo la física real del NES) redujo drásticamente la dificultad del crédito temporal y permitió entrenar con `SimTetrisPlacementEnv` (1:1 en NumPy) evaluando siempre en el NES real.
+<p align="center">
+  <img src="assets/checkpoints_comparison.png" alt="Comparación de tableros Exp. 3–6" width="800" />
+  <br />
+  <em>Tableros de control puro (Exp. 3–6): pilar central en IMPALA (NOOP/B) vs. reparto horizontal en Dueling.</em>
+</p>
 
 ## Arquitectura del repositorio
 
