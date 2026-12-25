@@ -68,7 +68,10 @@ def resolve_runtime_config(
 
     resolved = device if isinstance(device, torch.device) else select_device(device)
     if resolved.type != "cuda":
-        return RuntimeConfig(device=resolved)
+        return RuntimeConfig(
+            device=resolved,
+            channels_last=channels_last if resolved.type == "mps" else False,
+        )
 
     if fast_cuda:
         tf32 = True
@@ -103,8 +106,8 @@ def autocast_context(cfg: RuntimeConfig) -> AbstractContextManager[None]:
 
 
 def format_board_tensor(tensor: torch.Tensor, cfg: RuntimeConfig) -> torch.Tensor:
-    """Convert 4D board tensors to channels-last memory format on CUDA when enabled."""
-    if cfg.channels_last and cfg.device.type == "cuda" and tensor.ndim == 4:
+    """Convert 4D board tensors to channels-last memory format on CUDA/MPS when enabled."""
+    if cfg.channels_last and cfg.device.type in ("cuda", "mps") and tensor.ndim == 4:
         return tensor.to(memory_format=torch.channels_last)
     return tensor
 
@@ -118,7 +121,7 @@ def prepare_module(
     ``save()``, ``load()``, and optimizer construction.
     """
     raw_module = module.to(device=cfg.device)
-    if cfg.channels_last and cfg.device.type == "cuda":
+    if cfg.channels_last and cfg.device.type in ("cuda", "mps"):
         raw_module = raw_module.to(memory_format=torch.channels_last)
 
     if cfg.compile_mode != "none" and cfg.device.type == "cuda":

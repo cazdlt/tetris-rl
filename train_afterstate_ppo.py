@@ -107,7 +107,7 @@ def parse_args() -> argparse.Namespace:
         "--env-backend",
         type=str,
         default="inproc",
-        choices=["inproc", "mp"],
+        choices=["inproc", "mp", "rust"],
     )
     parser.add_argument(
         "--amp",
@@ -375,12 +375,113 @@ class _MpVectorSimEnv:
         self._procs.clear()
 
 
+class _RustVectorSimEnv:
+    """In-Rust vectorized simulator backed by `tetris_rs.RustVectorSimEnv` (GIL released during BFS)."""
+
+    def __init__(self, num_envs: int, env_kwargs: dict[str, Any]) -> None:
+        import importlib
+
+        try:
+            tetris_rs: Any = importlib.import_module("tetris_rs")
+        except ImportError as exc:
+            raise ImportError(
+                "`--env-backend rust` requires the compiled `tetris_rs` extension. "
+                "Build it with `uv run python scripts/build_rust_wheel.py --target local`."
+            ) from exc
+        self.num_envs = num_envs
+        self._env = tetris_rs.RustVectorSimEnv(
+            num_envs=num_envs,
+            level=int(env_kwargs["level"]),
+            line_weight=float(env_kwargs["line_weight"]),
+            reward_mode=str(env_kwargs["reward_mode"]),
+            survival_bonus=float(env_kwargs["survival_bonus"]),
+            game_over_penalty=float(env_kwargs["game_over_penalty"]),
+            max_pieces=int(env_kwargs["max_pieces"]),
+            max_lines=env_kwargs.get("max_lines"),
+        )
+        self._prev_lines = [0] * num_envs
+
+    def reset_all(
+        self, specs: list[tuple[int, int, int | None]]
+    ) -> list[tuple[np.ndarray, np.ndarray, int]]:
+        """Reset all N Rust environments with `(seed, level, max_lines)` specs."""
+        out: list[tuple[np.ndarray, np.ndarray, int]] = []
+        for idx, (seed, level, max_lines) in enumerate(specs):
+            b, lc, nt, _lvl = self._env.reset_one(idx, int(seed), int(level), max_lines)
+            self._prev_lines[idx] = 0
+            out.append((b, lc, int(nt)))
+        return out
+
+    def reset_many(
+        self, resets: list[tuple[int, int, int, int | None]]
+    ) -> list[tuple[np.ndarray, np.ndarray, int]]:
+        """Reset selected `(env_idx, seed, level, max_lines)` Rust environments."""
+        out: list[tuple[np.ndarray, np.ndarray, int]] = []
+        for idx, seed, level, max_lines in resets:
+            b, lc, nt, _lvl = self._env.reset_one(idx, int(seed), int(level), max_lines)
+            self._prev_lines[idx] = 0
+            out.append((b, lc, int(nt)))
+        return out
+
+    def step_all(
+        self, action_indices: np.ndarray
+    ) -> list[tuple[np.ndarray, np.ndarray, int, float, bool, bool, dict[str, Any]]]:
+        """Step all N Rust environments in one GIL-free call."""
+        (
+            boards_flat,
+            offsets,
+            lc_flat,
+            next_types,
+            rewards,
+            terms,
+            truncs,
+            levels,
+            scores,
+            lines,
+            pieces,
+        ) = self._env.step_all(np.asarray(action_indices, dtype=np.int64))
+        out: list[
+            tuple[np.ndarray, np.ndarray, int, float, bool, bool, dict[str, Any]]
+        ] = []
+        for i in range(self.num_envs):
+            s = int(offsets[i])
+            e = int(offsets[i + 1])
+            cur_lines = int(lines[i])
+            d_lines = max(0, cur_lines - self._prev_lines[i])
+            self._prev_lines[i] = cur_lines
+            info: dict[str, Any] = {
+                "lines": cur_lines,
+                "d_lines": d_lines,
+                "score": int(scores[i]),
+                "pieces": int(pieces[i]),
+                "current_level": int(levels[i]),
+            }
+            out.append(
+                (
+                    boards_flat[s:e],
+                    lc_flat[s:e],
+                    int(next_types[i]),
+                    float(rewards[i]),
+                    bool(terms[i]),
+                    bool(truncs[i]),
+                    info,
+                )
+            )
+        return out
+
+    def close(self) -> None:
+        """No-op cleanup for in-process Rust environments."""
+        return
+
+
 def _make_vector_sim_env(
     num_envs: int,
     backend: str,
     env_kwargs: dict[str, Any],
-) -> _InProcVectorSimEnv | _MpVectorSimEnv:
+) -> _InProcVectorSimEnv | _MpVectorSimEnv | _RustVectorSimEnv:
     """Create a vector SimTetrisPlacementEnv using the requested backend."""
+    if backend == "rust":
+        return _RustVectorSimEnv(num_envs, env_kwargs)
     if backend == "mp":
         return _MpVectorSimEnv(num_envs, env_kwargs)
     return _InProcVectorSimEnv(num_envs, env_kwargs)
@@ -723,6 +824,8 @@ def main() -> None:
         raise ValueError(
             "--num-envs > 1 requires --sim (multi-env rollout is only supported for SimTetrisPlacementEnv)."
         )
+    if args.env_backend == "rust" and not args.sim:
+        raise ValueError("--env-backend rust requires --sim.")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -760,9 +863,9 @@ def main() -> None:
     }
     env_cls = SimTetrisPlacementEnv if args.sim else TetrisPlacementEnv
     train_env = env_cls(**env_kwargs)
-    vec_env: _InProcVectorSimEnv | _MpVectorSimEnv | None = (
+    vec_env: _InProcVectorSimEnv | _MpVectorSimEnv | _RustVectorSimEnv | None = (
         _make_vector_sim_env(args.num_envs, args.env_backend, env_kwargs)
-        if args.num_envs > 1
+        if args.num_envs > 1 or (args.sim and args.env_backend == "rust")
         else None
     )
     max_moves = max(1, gravity_frames_for_level(args.level) // 2)

@@ -1167,3 +1167,32 @@ Medido en `mps` con `top_k=16` (`~370` tableros hoja por pieza):
 - **Artefactos:** `runs/perf/Exp24-sanity-fast-cuda-20261225T214103Z-{train,test}.jsonl` y `-{best,final}.pt`.
 - **Throughput y costo real:** `4m 06s` totales (`0.16 CU` consumidas, VM confirmada detenida con `Active assignments: 0`). Train `125.5 s` (`upd 1` = `65.2 s` incluyendo compilación inicial de `torch.compile`; `upd 2–8` = `14,336` pcs en `60.3 s` incluyendo `2 × 15`-ep evals = **`237.7 pcs/s` sostenidos**, **`~313k pcs/CU`**, coincidiendo al `0.1%` con la proyección de `237.4 pcs/s`).
 - **Estabilidad PPO y checkpoints:** sin divergencias bajo `bf16` + `compile`: `kl` en `0.0037–0.0176`, `ent` `3.05 → 2.64`, `vl` `1.130 → 1.063`, `gn` `0.38–2.37`. Eval `Sim` (`15` eps): `upd 4` `score=6,055` (`max=9,880`), `upd 8` `score=5,523` (`max=17,860`, `max_lines=23`). Test en NES real (`5` eps): `best.pt` `score=4,431` (`5.40` líneas), `final.pt` `score=4,191` (`5.00` líneas). Guardado y recarga de `best.pt`/`final.pt` vía `_raw_net` verificados sin errores.
+
+### Exp. 24-rust (Simulador/BFS en Rust + wheel precompilada en L4)
+
+- **Implementación:** crate `rust_tetris/` (`tetris_rs`, PyO3 `0.23` con `abi3-py312` compatible con Python `3.12`/`3.13`/`3.14`) con bitboards `[u16; 20]` (`FULL_ROW = 0x03FF`), búsqueda 30 Hz exacta indexada en pila (`3,800` estados, sin `HashMap`) y `RustVectorSimEnv` en proceso con liberación de GIL durante el BFS.
+- **Wheels precompiladas (`scripts/build_rust_wheel.py`):**
+  - macOS Apple Silicon: `wheels/tetris_rs-0.1.0-cp312-abi3-macosx_11_0_arm64.whl` (`262 KB`).
+  - Colab Linux (`x86_64`, compilación cruzada vía `zig`): `wheels/tetris_rs-0.1.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl` (`266 KB`), empaquetada automáticamente por `run_colab.py` e instalada en `.venv` (`uv pip install --python .venv/bin/python --force-reinstall --no-deps wheels/*.whl` + `uv run --no-sync python`).
+- **Paridad y velocidad en M1 (`lvl 18`):**
+  - Gate de paridad `100%` contra Python `enumerate_placements`: **`691` casos (`12,571` colocaciones)** en niveles `0/9/18/19/29`, *overhangs*/*tucks*, `gravity_frames`, `max_moves_per_drop` y validación de *waypoints* → **`0` discrepancias**.
+  - Latencia BFS `lvl 18`: Python `0.8444 ms/pc` → Rust (`Placement`) `0.0440 ms/pc` (**`19.2×`**) → Rust crudo (`enumerate_placements_rs`) **`0.0183 ms/pc`** (**`46.2×`**).
+  - `_RustVectorSimEnv` (`N=8`, un solo proceso sin `mp`): **`0.0233 ms/pc`** (**`42,842 env-steps/s`**).
+- **Validación end-to-end en Colab L4 (`Exp24-sanity-rust-l4`, `--num-envs 16 --env-backend rust --fast-cuda --rollout-pieces 2048 --minibatch-size 32`):**
+  - Instalación de wheel en `0.86 ms`, costo total **`0.03 CU`**.
+  - Throughput sostenido: **`265.0 pcs/s`** (vs `237.7 pcs/s` con `mp N=16`, **`+11.5%`** adicional eliminando procesos e IPC), equivalente a **`~349k pcs/CU`** (**`~2.86 CU` / `~1.05 h` por `1M` piezas**, **`~3.15×`** sobre el baseline L4 de `Exp. 23` y **`~9.46×`** sobre M1).
+  - Test NES real `2-ply` incluido en el sanity check: `score=29,573` (`max=31,021`).
+
+### Exp. 24-mps (Ablación local Apple M1 8 GB)
+
+Medición controlada en `mps` (`rollout=1,024`, `2` epochs, `c=64, b=4`, `hl_gauss 101 bins`, `fp32`):
+
+| Config | `mb` | `channels_last` | `update_ms/upd` | Pico `RSS` | Observación |
+| --- | ---: | --- | ---: | ---: | --- |
+| `mps fp32` | `16` | `False` | `34,392.3` | `354.9 MiB` | Bajo consumo RAM, limitado por launches |
+| **`mps fp32 + cl`** | **`16`** | **`True`** | **`26,270.7`** | **`1,037.5 MiB`** | **Más rápido (`1.31×` vs `mb=16`, `1.12×` vs `mb=32`), RAM segura** |
+| `mps fp32` | `32` | `False` | `29,427.6` | `2,344.9 MiB` | Baseline previo (`~28–30 pcs/s` totales) |
+| `mps fp32 + cl` | `32` | `True` | `35,961.5` | `2,344.9 MiB` | **Regresión `-22%`** por presión de memoria unificada (8 GB) |
+| `mps fp32` | `64` | `False` | *(cancelado >270s)* | *(swap)* | **Inseguro en M1 de 8 GB** |
+
+- **Receta segura recomendada para M1 local (8 GB):** `--sim --env-backend rust --num-envs 4 --rollout-pieces 1024 --minibatch-size 16 --channels-last` (evita `mp` y `mb >= 32` con `channels_last`, manteniendo RSS `~1 GB`). `rl/agents/runtime.py` habilita `--channels-last` explícito en `mps` manteniendo `False` por defecto para no regresionar `mb=32`.

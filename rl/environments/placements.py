@@ -1,13 +1,20 @@
 """NES Tetris placement enumeration (BFS with tucks/spins) and closed-loop executor."""
 
 import heapq
+import importlib
 from collections import deque
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
 from .tetris import _EMPTY_TILE, Tetris
+
+_tetris_rs: Any
+try:
+    _tetris_rs = importlib.import_module("tetris_rs")
+except ImportError:
+    _tetris_rs = None
 
 BOARD_ROWS = 20
 BOARD_COLS = 10
@@ -271,6 +278,8 @@ def enumerate_placements(
     spawn_y: int = 0,
     gravity_frames: int | None = None,
     max_moves_per_drop: int | None = None,
+    include_waypoints: bool = True,
+    use_rust: bool = True,
 ) -> list[Placement]:
     """Enumerate all reachable landing placements (supports tucks and spins).
 
@@ -285,7 +294,48 @@ def enumerate_placements(
         max_moves_per_drop: Legacy fallback when `gravity_frames` is None; converted via
             `gravity_frames = max_moves_per_drop * 2`. If both are None, disables gravity
             pruning (full geometric reachability).
+        include_waypoints: Whether to compute compressed closed-loop waypoints (False
+            skips waypoint construction for faster simulation).
+        use_rust: Use compiled `tetris_rs` bitboard extension when available.
     """
+    if use_rust and _tetris_rs is not None:
+        boards_arr, lines_arr, targets, waypoints_list = (
+            _tetris_rs.enumerate_placements_rs(
+                np.ascontiguousarray(board, dtype=np.uint8),
+                int(spawn_ori),
+                int(spawn_x),
+                int(spawn_y),
+                gravity_frames,
+                max_moves_per_drop,
+                include_waypoints,
+            )
+        )
+        if include_waypoints and waypoints_list is not None:
+            return [
+                Placement(
+                    board=boards_arr[i],
+                    lines_cleared=int(lines_arr[i]),
+                    target_x=int(targets[i][0]),
+                    target_y=int(targets[i][1]),
+                    target_ori=int(targets[i][2]),
+                    waypoints=tuple(
+                        (int(wx), int(wy), int(wo)) for wx, wy, wo in waypoints_list[i]
+                    ),
+                )
+                for i in range(len(targets))
+            ]
+        return [
+            Placement(
+                board=boards_arr[i],
+                lines_cleared=int(lines_arr[i]),
+                target_x=int(targets[i][0]),
+                target_y=int(targets[i][1]),
+                target_ori=int(targets[i][2]),
+                waypoints=(),
+            )
+            for i in range(len(targets))
+        ]
+
     start = (spawn_x, spawn_y, spawn_ori)
     if not is_valid_pose(board, spawn_x, spawn_y, spawn_ori):
         return []
@@ -710,6 +760,7 @@ class SimTetrisPlacementEnv:
             spawn_x=5,
             spawn_y=0,
             gravity_frames=self._gravity_frames,
+            include_waypoints=False,
         )
         return self._board, self._next_type, placements
 
@@ -738,6 +789,7 @@ class SimTetrisPlacementEnv:
             spawn_x=5,
             spawn_y=0,
             gravity_frames=self._gravity_frames,
+            include_waypoints=False,
         )
         terminated = len(next_placements) == 0
         truncated = (not terminated) and (

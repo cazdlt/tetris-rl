@@ -112,6 +112,16 @@ def _build_repo_archive(archive_path: Path) -> None:
             tar.add(py_file, arcname=py_file.name)
         for meta_file in ("pyproject.toml", "uv.lock"):
             tar.add(REPO_ROOT / meta_file, arcname=meta_file)
+        wheels_dir = REPO_ROOT / "wheels"
+        if wheels_dir.is_dir():
+            linux_wheels = sorted(
+                {
+                    *wheels_dir.glob("*linux_x86_64*.whl"),
+                    *wheels_dir.glob("*manylinux*.whl"),
+                }
+            )
+            for whl in linux_wheels:
+                tar.add(whl, arcname=f"wheels/{whl.name}")
 
 
 def _resolve_local_checkpoint(raw_path: str) -> Path:
@@ -596,7 +606,7 @@ def main() -> int:
         snapshot_parts = [
             "echo '--- REMOTE ENV ---'",
             (
-                'uv run python -c "import sys, torch; '
+                'uv run --no-sync python -c "import sys, torch; '
                 "gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none'; "
                 "print(f'python={sys.version.split()[0]} torch={torch.__version__} "
                 "cuda={torch.cuda.is_available()} gpu={gpu}')\""
@@ -614,6 +624,9 @@ def main() -> int:
         ]
         if not args.no_sync:
             setup_parts.append("uv sync --frozen")
+        setup_parts.append(
+            "if ls wheels/*.whl >/dev/null 2>&1; then uv pip install --python .venv/bin/python --force-reinstall --no-deps wheels/*.whl; fi"
+        )
         setup_parts.extend(snapshot_parts)
         setup_cmd = "set -e && " + " && ".join(setup_parts)
         t_phase = time.monotonic()
@@ -650,10 +663,11 @@ def main() -> int:
         for idx, cmd in enumerate(prepared_cmds, start=1):
             if idx == 1:
                 time.sleep(2.0)
-            cmd_str = shlex.join(["uv", "run", "python", *cmd])
+            cmd_str = shlex.join(["uv", "run", "--no-sync", "python", *cmd])
             train_cmd = (
                 f"cd {shlex.quote(REMOTE_DIR)} && "
-                f"MPLCONFIGDIR=/tmp/matplotlib PYTHONUNBUFFERED=1 {cmd_str}"
+                f"MPLCONFIGDIR=/tmp/matplotlib PYTHONUNBUFFERED=1 "
+                f"TRITON_DEFAULT_FP_FUSION=1 {cmd_str}"
             )
             logger.info(f"[{idx}/{total}] Executing: {cmd_str}")
             t0 = time.monotonic()

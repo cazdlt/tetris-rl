@@ -20,7 +20,7 @@ Referencia viva de trampas encontradas, detalles de hiperparámetros y palancas 
 - **Entropía en PPO (`ent_coef`):** con `6` acciones la entropía máxima es `ln(6) ≈ 1.79`. Con `ent_coef=0.02` y `120` updates (Exp. 9–10), la entropía apenas bajó a `1.68–1.71`. Para corridas largas (`500k–1M` pasos) bajar a `0.005–0.01`.
 - **Decay lineal de `lr` en corridas cortas:** `lr` cae a `~0` al final del run; en el último update `approx_kl` y `clipfrac` parecen `0.0` aunque sí hubo aprendizaje en updates intermedios. Revisar `stats_history` completo en el JSONL, no solo `last_stats`.
 - **Inicialización de `impala` en `ActorCriticNet`:** dejar Kaiming (default de PyTorch) en `ImpalaConvSequence` (estándar en CleanRL/Procgen para bloques residuales) y ortogonal (`std=0.01` / `1.0`) en las cabezas `actor`/`critic`.
-- **Evaluación de `final.pt` vs `best.pt`:** `main.py` y `train_ppo.py` evalúan los pesos finales en memoria (`final.pt`), no `best.pt`. Además `best.pt` se guarda por un solo episodio ruidoso de entrenamiento.
+- **Evaluación de `final.pt` vs `best.pt`:** `train_dqn.py` y `train_ppo.py` evalúan los pesos finales en memoria (`final.pt`), no `best.pt`. Además `best.pt` se guarda por un solo episodio ruidoso de entrenamiento.
 
 ## Gotchas de reward shaping (`survival_v*`)
 
@@ -52,3 +52,23 @@ Referencia viva de trampas encontradas, detalles de hiperparámetros y palancas 
 - **Por qué `2-ply` con `top_k=16` tiene piso de `~50–60 ms/pieza` en `mps`:** perfilado sobre `Exp. 22`: `~370` tableros hoja/pieza tienen `0.0%` duplicados (con 1-reroll, `p1 ≠ p2` el 98% del tiempo), `BFS` toma `9.96 ms`, `critic_7x` solo `3.87 ms`, y `encode_boards` (`fp32`) consume `53.54 ms` (`fp16` empeora a `58.12 ms`). Con `370` tableros MPS ya está ~85% saturado (`5×` batching solo gana `1.19×`, `10×` gana `1.24×`).
 - **Por qué se entrena en `1-ply` y `2-ply` se deja para inferencia:** al medir eficiencia por *tiempo de reloj*, meter `2-ply` (`~64 ms/pieza` en MPS) dentro del *rollout* de entrenamiento costaría `~5–8×` más tiempo de pared (`~4–7h` en vez de `~48m` para `82k` piezas). Por eso el *training loop* corre en `1-ply` y `2-ply` se reserva para evaluación/inferencia.
 - **Por qué `1L = 0` desde cero no funciona (problema de *bootstrapping*):** en `Exp. 21` y `Exp. 22`, durante las primeras `30k` piezas el agente solo descubre `1L` y `2L` (`4L = 0`). Quitar `1L` desde el inicio corta la única señal densa de supervivencia (o lo empuja a *doubles* en vez de *singles*). Alternativas limpias: (1) *warm-start* (`--resume`) desde un checkpoint que ya sobrevive + bajar `ent_coef`, o (2) **presupuesto finito de líneas** (`max_lines=230` hasta *killscreen*) con `nes_score`, donde `1L` sigue siendo positivo al inicio para sobrevivir, pero una vez el agente llega a `230` líneas la única forma de subir el retorno es aumentar el Tetris rate.
+
+## Ideas a futuro (mejoras de juego habilitadas por throughput rápido en GPU + Rust)
+
+Con entrenamiento `1-ply` rápido en L4 (`~237+ pcs/s`, `~3.2 CU` por `1M` piezas) y BFS nativo en Rust (`tetris_rs`), se destraban varios frentes de investigación (siempre evaluando 1 variable a la vez con mismo presupuesto de reloj/`CU`):
+
+- **Entrenamiento con búsqueda (`2-ply` en el loop):**
+  - **Destilación / Policy Iteration (`2-ply → 1-ply`):** recolectar datos con `2-ply` (con `prior_weight` estilo Gumbel) y entrenar la red `1-ply` para imitar su política/valor; mantiene inferencia `1-ply` dentro del ARE del NES real (`167–300 ms`) sin perder frames en `lvl 29`.
+  - **Targets de valor mejorados por `2-ply`:** entrenar `V` con `max_a2 (r + γ V(s''))` o *expectimax* exacto sobre la distribución 1-reroll de la 3ª pieza (menor varianza que rollouts estocásticos).
+  - **`3-ply` con poda / beam (solo eval/análisis):** viable con BFS bitboard nativo (`<0.05 ms/call`) + GPU batcheada.
+- **Arquitecturas y representación:**
+  - **Escalar `KataGoAfterstateNet`:** probar `c=128/192`, `b=6–10` y cabezas MLP más ricas preservando el reuso `×7` de `2-ply`.
+  - **Contexto dentro del backbone (`FiLM` / `AdaGN`):** inyectar `level_feats` (y opcionalmente `next_piece` en entrenamiento puro `1-ply`) dentro de los bloques residuales.
+  - **Híbrido `ResNet + Row-Transformer`:** 20 tokens (1 por fila), atención `20×20` casi gratuita en GPU y campo receptivo vertical directo para pozos profundos.
+  - **Canales espaciales observables adicionales:** planos derivados del tablero visible (densidad por fila, mapa de huecos/altura/pozo), manteniendo `100%` legalidad sin RAM oculta.
+  - **Simetría horizontal (espejo) en `V(s', next)`:** `fliplr` + swap `L↔J`, `S↔Z` solo como regularización/aumento del crítico (las rotaciones/paredes del NES no son 100% simétricas).
+  - **Normalización con batches grandes:** comparar `GroupNorm` vs `LayerNorm`/`RMSNorm`/`BatchRenorm` con batches de `1,000+` tableros.
+- **Objetivo de RL y rigor experimental:**
+  - **Corridas largas (`500k–5M` piezas):** empujar `tetris_rate` por encima de `40–70%+` y acercarse al `maxout` (`999,999`) en `lvl 18`.
+  - **Múltiples seeds en `--batch` y evaluación masiva (`50–100` eps en `Sim`):** separar mejoras reales de ruido antes de confirmar en NES real.
+  - **Curriculum y exploración:** schedules de `ent_coef`, mezcla adaptativa `lvl 18/19/29` y ajuste de `PopArt` / soporte de `HL-Gauss`.

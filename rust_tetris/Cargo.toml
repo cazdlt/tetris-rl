@@ -1,0 +1,22 @@
+[package]
+name = "tetris_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Bitboard 30 Hz NES Tetris placement enumerator and vectorized simulator (PyO3)"
+
+[lib]
+name = "tetris_rs"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["abi3-py312"] }
+numpy = "0.23"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
