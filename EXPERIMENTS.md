@@ -1035,6 +1035,37 @@ Medido en `mps` con `top_k=16` (`~370` tableros hoja por pieza):
   2. **Por qué `tr` sigue bajo (`1.6–2.6%`):** en `82k` piezas mixtas, la entropía quedó alta (`ent=1.10` vs `0.65` en `Exp. 22`) y el agente nunca llegó a tocar el techo `max_lines=230` en train (`max=212` en eval), por lo que el presupuesto finito de líneas todavía no se activó para presionar contra *singles*.
   3. **Siguiente paso:** continuar desde `Exp. 23` (`--resume`, corrida larga `~2h` con `ent_coef` menor) para cruzar el techo de `230` líneas y medir si el presupuesto finito empuja `tr` y `pts/L` hacia arriba.
 
+## Experimento 24 — `AfterstatePPO` resumido (`+163,840 → 245,760` pcs, `ent_coef=0.003`, `ks_prob=0.15`, `lr=1e-4 → 1e-5`, `mps`)
+
+**Fecha:** 2026-12-25
+**Logs:** `runs/Tetris-AfterstatePPO-resnet-nes_score-lvlfeat-mixks-resume-sim-lvl18-20261225T181952Z-{train,test,test-2ply}.jsonl`
+**Checkpoints:** `runs/Tetris-AfterstatePPO-resnet-nes_score-lvlfeat-mixks-resume-sim-lvl18-20261225T181952Z-{best,final}.pt`
+**Config:** `--resume` desde `Exp. 23 final.pt` (`prev_updates=80, prev_pieces=81,920`), `--sim --level 18 --level-features --max-lines 230 --ks-prob 0.15 --ks-max-lines 150 --reward-mode nes_score --line-weight 1.0 --critic-mode hl_gauss --hl-num-bins 101 --hl-v-min -10.0 --hl-v-max 600.0 --best-metric score --max-pieces 1000 --total-pieces 163840 --rollout-pieces 1024 --update-epochs 2 --minibatch-size 32 --lr 1e-4 --lr-end 1e-5 --lr-warmup-frac 0.05 --ent-coef 0.003 --eval-every 20 --eval-episodes 15 --test-episodes 10 --two-ply-test --two-ply-episodes 5 --two-ply-prior-weight 1.0 --top-k 16 --device mps --seed 100` (`510,648` params, `160` updates).
+**Duración:** `2h19m19s` totales (`119.19m` train, `1,246` eps, `49,751` líneas en train estocástico, **`~23.2–27.4 pcs/s`**; `20.1m` test NES real).
+
+- **Curva de evaluación periódica greedy (`15` eps en `Sim`, `lvl 18`, 1-ply, BFS 30 Hz):**
+
+| `upd` | `pcs` acum. | Train `lines` | `ent` | `vl` | `gn` | `v / max_ret` | Eval `score` (`max`) | `lines` (`max`) | `tr` | `pts/L` | `holes` (`1st@`) | `well` (`R%`) | `4L` | `s@130` | `s@230` |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: | ---: |
+| `20` | `102,400` | `23.94` *(`u16`)* | `0.95` | `1.611` | `2.67` | `10.33 / 43.2` | `82,471` (`207k`) | `72.6` (`165`) | `3.7%` | `1,136` | `7.6` (`4.3`) | `1.65` (`34%`) | `10` | `165k` `(2)` | — |
+| `40` | `122,880` | `26.60` *(`u32`)* | `0.97` | `1.541` | `2.41` | `10.68 / 39.8` | `208,551` (`352k`) | `162.3` (`230`) | `5.1%` | `1,285` | `6.9` (`8.6`) | `1.67` (`31%`) | `31` | `158k` `(11)` | `301k` `(4)` |
+| `60` | `143,360` | `28.84` *(`u48`)* | `0.86` | `1.613` | `2.67` | `15.29 / 45.0` | `243,341` (`474k`) | `154.7` (`231`) | `9.7%` | `1,573` | `4.6` (`10.7`) | `2.15` (`45%`) | `56` | `207k` `(10)` | `411k` `(4)` |
+| `80` | `163,840` | `47.82` | `0.82` | `1.825` | `3.01` | `23.46 / 56.5` | `322,023` (`523k`) | `178.1` (`232`) | `13.9%` | `1,808` | `5.0` (`7.6`) | `2.53` (`56%`) | `93` | `225k` `(12)` | `436k` `(6)` |
+| `100` | `184,320` | `43.18` *(`u96`)* | `0.72` | `1.917` | `2.95` | `25.76 / 61.8` | `342,071` (`644k`) | `149.9` (`231`) | `23.1%` | `2,281` | `4.2` (`12.6`) | **`3.48` (`71%`)** | `130` | `287k` `(10)` | **`601k`** `(3)` |
+| `120` | `204,800` | `51.46` *(`u112`)* | `0.66` | `2.226` | `3.91` | `33.49 / 80.9` | `431,244` (`690k`) | `179.9` (`231`) | **`24.0%`** | **`2,397`** | `3.4` (`13.5`) | `2.86` (`62%`) | `162` | `282k` `(11)` | `559k` `(8)` |
+| `140` | `225,280` | `58.66` *(`u128`)* | `0.67` | `2.007` | `3.66` | `33.25 / 72.1` | `374,207` (`535k`) | `189.1` (`231`) | `16.1%` | `1,979` | **`3.3`** (`12.8`) | `2.50` (`53%`) | `114` | `230k` `(14)` | `491k` `(6)` |
+| **`160`** | **`245,760`** | **`58.64`** | `0.79` | `1.879` | `3.96` | `30.97 / 62.0` | **`465,951` (`643k`)** | **`194.6` (`232`)** | `23.8%` | `2,394` | **`3.3`** (`10.1`) | `3.00` (`67%`) | **`174`** | **`293k` (`13`)** | `571k` `(8)` |
+
+- **Evaluación greedy en NES real (`frame_skip=1`, BFS 30 Hz exacto, `final.pt` == `best.pt`):**
+  - **`lvl 18` 1-ply (`10` eps, `max_lines=230`):** **`score=518,738` (`max=645,008`)**, **`tr=24.8%`** (`13.0` Tetrises/ep), **`pts/L=2,474`**, `lines=209.70` (`max=231`), **`holes=2.8`** (`1st@7.5`), **`well=2.92` (`R=64%`)**, `1L=687, 2L=283, 3L=108, 4L=130`, **`s@130=286,749` (`10/10`)**, **`s@230=580,763` (`6/10`)**.
+  - **`lvl 18` 2-ply (`k=16, pw=1.0`, `5` eps, `max_lines=230`):** **`score=628,491` (`max=691,783`)**, **`tr=28.8%`** (`16.2` Tetrises/ep), **`pts/L=2,791`**, `lines=225.20` (`max=233`), `holes=3.1` (**`1st@19.6`**), **`well=3.02` (`R=65%`)**, `1L=299, 2L=148, 3L=69, 4L=81`, **`s@130=311,324` (`5/5`)**, **`s@230=643,266` (`4/5`)**.
+  - **`KS lvl 29` 1-ply (`10` eps, `0.5` mov/fila reales):** **`score=40,690` (`max=179,062`)**, **`tr=13.2%`**, **`pts/L=2,695`**, `lines=15.10` (`max=37`), **`holes=2.4`** (`1st@6.4`), `well=2.82` (`R=57%`), `1L=53, 2L=24, 3L=10, 4L=5`.
+- **Lecturas clave:**
+  1. **Salto de régimen completo en eficiencia y *stacking* sin ningún shaping manual:** al cruzar el techo `max_lines=230` con `ent_coef=0.003` y `level_features`, el agente desarrolló *right-well stacking* genuino (`R=64–67%`, `well=3.0`), bajó `holes` a `2.8` y multiplicó el puntaje en NES real `lvl 18` **`8.0×`** en 1-ply (`65k → 519k`) y **`3.8×`** en 2-ply (`164k → 628k`, **`max=692k` pre-killscreen**).
+  2. **`2-ply` con `pw=1.0` ahora SÍ amplifica los Tetrises:** a diferencia de `Exp. 21/22` donde `2-ply` destruía el `tr` (`8% → 0%`), aquí **`2-ply (pw=1.0)` subió el `tr` de `24.8% → 28.8%`** y **`pts/L` de `2,474 → 2,791`** (`+21%` score y `19.6` piezas iniciales sin huecos).
+  3. **En `KS lvl 29` real (`0.5` mov/fila):** incluso en 1-ply metió **`5` Tetrises** (`tr=13.2%`, **`max=179k`**), aunque `lines` avg (`15.1` vs `17.6` en `Exp. 23`) refleja que aún intenta abrir pozo derecho (`R=57%`) en *killscreen*.
+  4. **Todavía sin techo:** `upd 160` fue el mejor punto de toda la corrida (`466k` en `Sim`, `519k`/`628k` en NES real) con `ent=0.79` y `gn=3.96` estables. Siguiente salto natural: otro `--resume` (o entrenamiento más largo en GPU Colab L4) hacia `500k–1M` piezas buscando `tr > 50%` y `maxout` (`999,999`).
+
 ## Infraestructura: ejecución remota en Google Colab (`run_colab.py`, post-Exp. 23)
 
 - **Motivación:** destrabar corridas largas y ablaciones sin saturar el Apple Silicon local (`mps`).
