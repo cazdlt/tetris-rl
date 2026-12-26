@@ -107,6 +107,20 @@ uv run python -m colab_runner --gpu L4 --batch ablations.txt --continue-on-error
 
 Los logs (`*.jsonl`) y checkpoints (`*.pt`) se guardan en `runs/` (ignorado en `.gitignore`).
 
+### Grabación de video (NES real, listo para blog)
+
+Requiere `ffmpeg`. Captura *headless* a `60 fps` con escalado *nearest-neighbor* en C (`768×788` con barra HUD opcional), H.264 `yuv420p` + `+faststart`:
+
+```bash
+uv run python scripts/record_gameplay.py \
+  --checkpoint runs/<checkpoint>.pt \
+  --seed 1254 --level 18 --max-lines 230 \
+  --two-ply --top-k 16 --two-ply-prior-weight 1.0 \
+  --output assets/maxout.mp4
+```
+
+Opciones útiles: `--no-hud`, `--speed 2.0`, `--encoder h264_videotoolbox --reencode` (captura por hardware en Apple Silicon y recomprime con `libx264`).
+
 ## Referencias
 
 - [gym-tetris](https://github.com/Kautenja/gym-tetris)

@@ -287,6 +287,14 @@ def parse_args() -> argparse.Namespace:
         help="x264 encoding preset (default: veryfast; use 'slow' for smallest file size).",
     )
     parser.add_argument(
+        "--reencode",
+        action="store_true",
+        help=(
+            "When using `h264_videotoolbox`, capture fast to a temporary file, then "
+            "re-encode to `--output` with `libx264 -preset slow -crf <crf>` and delete the temp file."
+        ),
+    )
+    parser.add_argument(
         "--hold-end-s",
         type=float,
         default=2.5,
@@ -339,9 +347,15 @@ def main() -> int:
     hud_thread: threading.Thread | None = None
     hud_r: int | None = None
 
+    record_path = (
+        args.output.with_name(f"{args.output.stem}.raw_tmp{args.output.suffix}")
+        if args.reencode and args.encoder == "h264_videotoolbox"
+        else args.output
+    )
+
     if args.no_hud:
         writer = _open_ffmpeg_writer(
-            args.output,
+            record_path,
             NES_W,
             NES_H,
             fps=args.fps,
@@ -363,7 +377,7 @@ def main() -> int:
                     hud_fh.write(item)
 
         writer = _open_ffmpeg_writer(
-            args.output,
+            record_path,
             NES_W,
             NES_H,
             fps=args.fps,
@@ -555,6 +569,38 @@ def main() -> int:
         rc = writer.wait()
         if rc != 0:
             raise RuntimeError(f"ffmpeg failed (rc={rc}):\n{stderr_out}")
+
+    if record_path != args.output:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        assert ffmpeg_bin is not None
+        print(f"Re-encoding {record_path.name} -> {args.output.name} (libx264 slow)...")
+        reenc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(record_path),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "slow",
+                "-crf",
+                str(args.crf),
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(args.output),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if reenc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg re-encode failed (rc={reenc.returncode}):\n{reenc.stderr}"
+            )
+        record_path.unlink(missing_ok=True)
 
     elapsed = time.perf_counter() - t0
     size_mb = args.output.stat().st_size / (1024 * 1024)
