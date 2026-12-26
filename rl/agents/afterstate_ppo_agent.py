@@ -22,6 +22,13 @@ from rl.environments.placements import (
     gravity_frames_for_level,
 )
 
+try:
+    import tetris_rs as _tetris_rs
+
+    _enumerate_placements_rs = getattr(_tetris_rs, "enumerate_placements_rs", None)
+except ImportError:
+    _enumerate_placements_rs = None
+
 from .afterstate_agent import _one_hot_pieces, _ResBlock
 from .runtime import (
     RuntimeConfig,
@@ -657,34 +664,58 @@ class AfterstatePPOAgent:
         top_indices = np.argpartition(logits1, -k)[-k:]
 
         next_ori = SPAWN_ORIENTATIONS[next_piece_type]
-        all_boards2: list[np.ndarray] = []
-        all_imm2: list[float] = []
+        all_boards2_chunks: list[np.ndarray] = []
+        all_lines2_chunks: list[np.ndarray] = []
         group_slices: list[tuple[int, int, int]] = []
+        offset2 = 0
 
         for idx in top_indices:
             p1 = placements[int(idx)]
-            p2_list = enumerate_placements(
-                p1.board,
-                next_ori,
-                spawn_x=5,
-                spawn_y=0,
-                gravity_frames=gravity_frames,
-                max_moves_per_drop=None
-                if gravity_frames is not None
-                else max_moves_per_drop,
-            )
-            start = len(all_boards2)
-            for p2 in p2_list:
-                all_boards2.append(p2.board)
-                all_imm2.append(self._immediate_reward(p2, level=current_level))
-            group_slices.append((int(idx), start, len(all_boards2)))
+            if _enumerate_placements_rs is not None and gravity_frames is not None:
+                b2_chunk, l2_chunk, _, _ = _enumerate_placements_rs(
+                    np.ascontiguousarray(p1.board, dtype=np.uint8),
+                    next_ori,
+                    5,
+                    0,
+                    int(gravity_frames),
+                )
+                n2 = int(b2_chunk.shape[0])
+                if n2 > 0:
+                    all_boards2_chunks.append(b2_chunk)
+                    all_lines2_chunks.append(l2_chunk)
+                group_slices.append((int(idx), offset2, offset2 + n2))
+                offset2 += n2
+            else:
+                p2_list = enumerate_placements(
+                    p1.board,
+                    next_ori,
+                    spawn_x=5,
+                    spawn_y=0,
+                    gravity_frames=gravity_frames,
+                    max_moves_per_drop=None
+                    if gravity_frames is not None
+                    else max_moves_per_drop,
+                )
+                n2 = len(p2_list)
+                if n2 > 0:
+                    all_boards2_chunks.append(
+                        np.stack([p2.board for p2 in p2_list], axis=0).astype(
+                            np.uint8, copy=False
+                        )
+                    )
+                    all_lines2_chunks.append(
+                        np.array([p2.lines_cleared for p2 in p2_list], dtype=np.uint8)
+                    )
+                group_slices.append((int(idx), offset2, offset2 + n2))
+                offset2 += n2
 
-        if all_boards2:
-            b2_arr = np.stack(all_boards2, axis=0)
+        if offset2 > 0:
+            b2_arr = np.concatenate(all_boards2_chunks, axis=0)
+            l2_arr = np.concatenate(all_lines2_chunks, axis=0)
             v2 = self._score_expected_next_values(
                 b2_arr, next_piece_type, current_level=current_level
             )
-            imm2_arr = np.array(all_imm2, dtype=np.float32)
+            imm2_arr = self._immediate_rewards_from_lines(l2_arr, level=current_level)
             tot2 = imm2_arr + self.gamma * v2
         else:
             tot2 = np.empty(0, dtype=np.float32)
