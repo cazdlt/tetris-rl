@@ -1196,3 +1196,68 @@ Medición controlada en `mps` (`rollout=1,024`, `2` epochs, `c=64, b=4`, `hl_gau
 | `mps fp32` | `64` | `False` | *(cancelado >270s)* | *(swap)* | **Inseguro en M1 de 8 GB** |
 
 - **Receta segura recomendada para M1 local (8 GB):** `--sim --env-backend rust --num-envs 4 --rollout-pieces 1024 --minibatch-size 16 --channels-last` (evita `mp` y `mb >= 32` con `channels_last`, manteniendo RSS `~1 GB`). `rl/agents/runtime.py` habilita `--channels-last` explícito en `mps` manteniendo `False` por defecto para no regresionar `mb=32`.
+
+## Experimento 25 (parcial) — `AfterstatePPO` en Colab L4 (`rust N=16`, `--fast-cuda`, `245k → 450k` pcs)
+
+**Fecha:** 2026-12-25
+**Logs y artefactos:** `runs/colab-tetris-exp25-20261225T223744Z.log`, `runs/Exp25-AfterstatePPO-1M-lvl18-rust-l4-20261225T223849Z-best.pt` *(no se descargó `train.jsonl` ni `final.pt` por caída del WebSocket)*
+**Config:** `--resume` desde `Exp. 24 final.pt` (`prev_updates=240, prev_pieces=245,760`), `--sim --num-envs 16 --env-backend rust --fast-cuda --rollout-pieces 2048 --minibatch-size 32 --update-epochs 2 --level 18 --level-features --max-lines 230 --ks-prob 0.15 --ks-max-lines 150 --reward-mode nes_score --line-weight 1.0 --critic-mode hl_gauss --hl-num-bins 101 --hl-v-min -10.0 --hl-v-max 600.0 --best-metric score --max-pieces 1000 --total-pieces 819200 --lr 8e-5 --lr-end 8e-6 --lr-warmup-frac 0.03 --ent-coef 0.003 --eval-every 25 --eval-episodes 15 --test-episodes 10 --two-ply-test --two-ply-episodes 5 --two-ply-prior-weight 1.0 --top-k 16 --seed 200`.
+**Estado y costo:** interrumpido tras **`~9 min`** por **`RuntimeError: Connection was lost.`** en `colab_cli/runtime.py:305` (suspensión de la laptop macOS → caída del WebSocket; el `finally` de `run_colab.py` rescató `best.pt` y apagó la VM con `Active assignments: 0`). Costo: **`0.28 CU`** (`596.89 → 596.61 CU`).
+- **Observación de perfilado (`upd 1`, incluyendo compilación):** `33.8 pcs/s`, desglose **`t=35% / 0% / 65%`** (`infer / env / update`) — el simulador/BFS en Rust (`N=16`) quedó en **`0%` del tiempo de pared**.
+
+### Salto medido en `best.pt` rescatado (`upd 100/400`, `450,560` pcs totales, `Sim` 1-ply `15` eps `lvl 18`)
+
+| Métrica | `Exp. 24 final.pt` (`245.8k` pcs) | **`Exp. 25 best.pt` (`450.6k` pcs)** | Delta |
+| --- | ---: | ---: | ---: |
+| `avg_score` | `465,951` | **`614,593`** | **`+31.9%`** |
+| `max_score` | `643k` | **`858,760`** | **`+216k`** |
+| `tetris_rate` | `23.8%` | **`36.2%`** | **`+12.4 pp`** |
+| `pts_per_line` | `2,394` | **`3,055`** | **`+27.6%`** |
+| `avg_lines` (`max`) | `194.6` (`232`) | **`201.2`** (`233`) | `+6.6` |
+| `score_at_130` (`reached`) | `293k` (`13/15`) | **`362,462`** (`13/15`) | **`+23.7%`** |
+| `score_at_230` (`reached`) | `571k` (`8/15`) | **`728,956`** (`9/15`) | **`+27.7%`** |
+| `mid_holes` | `3.3` | **`2.05`** | **`-38%`** |
+| `first_hole_pc` | `10.1` | **`27.7`** | **`2.74×`** |
+| `avg_well_depth` (`R%`) | `3.00` (`67%`) | **`3.77`** (`70.2%`) | `+0.77` |
+
+- **Hallazgo operativo:** `run_colab.py` mantiene la ejecución atada a un WebSocket en streaming desde `colab exec`; si la laptop se suspende o pierde red, `colab exec` aborta y `run_colab.py` apaga la VM. Para corridas largas (`~1h`), hace falta mantener el Mac despierto (`caffeinate -i`, tapa abierta) **o** lanzar el proceso remoto desacoplado (`nohup`) y reconectar para descargar artefactos.
+- **Siguientes pasos:** este `best.pt` (`450.6k` pcs, sin estado de optimizador) ya es un salto enorme hacia el `maxout` (`859k` en `Sim`). Si se quiere continuar desde él (o correr `~1h` sin depender de la laptop), conviene primero evaluar `best.pt` en NES real `lvl 18` (`1-ply`/`2-ply`) o lanzar un nuevo run desde él con `nohup` / `caffeinate`.
+
+## Experimento 25b — `AfterstatePPO` desacoplado en Colab L4 (`450.6k → 1,065.0k` pcs, **MAXOUT en NES real**)
+
+**Fecha:** 2026-12-25
+**Logs y artefactos:** `runs/Exp25b-AfterstatePPO-1M-lvl18-rust-l4-20261225T225305Z-{train,test,test-2ply}.jsonl`, `-{best,final}.pt`, `runs/colab-tetris-exp25b-20261225T225154Z.log`, `runs/colab-tetris-exp25b-20261225T231226Z.log`.
+**Config:** `--resume` desde `Exp. 25 best.pt` (`prev_updates=340, prev_pieces=450,560`, Adam reiniciado en limpio), `--sim --num-envs 16 --env-backend rust --fast-cuda --rollout-pieces 2048 --minibatch-size 32 --update-epochs 2 --level 18 --level-features --max-lines 230 --ks-prob 0.15 --ks-max-lines 150 --reward-mode nes_score --line-weight 1.0 --critic-mode hl_gauss --hl-num-bins 101 --hl-v-min -10.0 --hl-v-max 600.0 --best-metric score --max-pieces 1000 --total-pieces 614400 --lr 6e-5 --lr-end 6e-6 --lr-warmup-frac 0.05 --ent-coef 0.003 --eval-every 25 --eval-episodes 15 --test-episodes 10 --two-ply-test --two-ply-episodes 5 --two-ply-prior-weight 1.0 --top-k 16 --seed 250`.
+**Duración y costo:** **`52.45m`** totales en VM (`22.53m` train **`1,351.9s`** + `29.9m` test NES real redundante de `final.pt` y `best.pt`). Costo total: **`2.36 CU`** (`596.61 → 594.25 CU`, VM detenida con `Active assignments: 0`): **`~1.03 CU` train** vs **`~1.33 CU` test NES real**.
+- **Throughput real sostenido (L4, `rust N=16`, `--fast-cuda`):** escaló de `335.1` (`upd 30`) → **`455.9 pcs/s`** (`upd 300`, **`t=23% infer / 2% env / 75% update`**, GPU `87–88%`, `968 MiB` VRAM) — **`~601k pcs/CU`** (**`~1.66 CU` / `~37 min` por `1M` pcs**).
+
+### Curva de evaluación periódica greedy (`Sim`, `15` eps, `lvl 18`, 1-ply)
+
+| `upd` | `pcs` acum. | Train `lines` | `ent` | `vl` | `gn` | Eval `score` (`max`) | `lines` (`max`) | `tr` | `pts/L` | `holes` (`1st@`) | `well` (`R%`) | `s@130` (`n`) | `s@230` (`n`) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| `25` | `502k` | — | — | — | — | `556,948` (`791k`) | `190.5` (`233`) | `34.7%` | `2,923` | `1.8` (`12.1`) | `3.71` (`70%`) | `370k` (`13`) | `695k` (`9`) |
+| `50` | `553k` | `122.3` *(`u60`)* | `0.44` | `1.989` | `3.82` | `607,291` (`889k`) | `197.1` (`233`) | `37.5%` | `3,081` | `2.1` (`22.5`) | `4.17` (`76%`) | `369k` (`14`) | `733k` (`9`) |
+| `75` | `604k` | — | — | — | — | `695,624` (`882k`) | `207.6` (`232`) | `42.0%` | `3,351` | `2.0` (`13.7`) | `4.31` (`73%`) | `377k` (`14`) | `784k` (`12`) |
+| `100` | `655k` | `118.2` *(`u90`)* | `0.51` | `2.322` | `5.09` | `696,252` (`908k`) | `202.3` (`231`) | `44.7%` | `3,441` | `1.7` (`15.2`) | `4.51` (`77%`) | `419k` (`14`) | `797k` (`9`) |
+| `125` | `707k` | `95.1` *(`u120`)* | `0.49` | `2.168` | `4.21` | `693,361` (`946k`) | `198.3` (`233`) | `45.2%` | `3,496` | `1.5` (`33.5`) | `4.51` (`76%`) | `432k` (`13`) | `823k` (`10`) |
+| `150` | `758k` | `125.1` | `0.46` | `2.230` | `4.67` | `708,449` (`948k`) | `191.9` (`233`) | `49.9%` | `3,691` | `1.4` (`25.2`) | `4.50` (`75%`) | `450k` (`13`) | `872k` (`9`) |
+| `175` | `809k` | `142.8` *(`u180`)* | `0.46` | `2.254` | `5.94` | `639,643` (`961k`) | `188.4` (`233`) | `45.3%` | `3,395` | `2.0` (`24.3`) | `4.29` (`73%`) | `414k` (`15`) | `813k` (`7`) |
+| `200` | `860k` | — | — | — | — | `722,639` (**`1,002,900`**) | `196.9` (`233`) | `48.5%` | `3,669` | `1.9` (`9.4`) | `4.41` (`75%`) | `427k` (`13`) | `868k` (`10`) |
+| `225` | `911k` | `169.8` *(`u210`)* | `0.36` | `2.208` | `5.17` | `745,377` (`966k`) | `203.4` (`233`) | `48.2%` | `3,665` | `1.7` (`18.4`) | `4.59` (`76%`) | `432k` (`13`) | `853k` (`12`) |
+| `250` | `963k` | `148.4` *(`u240`)* | `0.39` | `2.125` | `4.34` | `733,684` (**`1,052,360`**) | `191.5` (`232`) | **`52.8%`** | **`3,832`** | **`1.4`** (`19.9`) | **`4.99` (`82%`)** | **`459k`** (`13`) | **`921k`** (`7`) |
+| `275` | `1,014k` | `151.2` *(`u270`)* | `0.41` | `2.250` | `5.56` | `765,113` (**`1,009,200`**) | `214.3` (`232`) | `45.8%` | `3,570` | `1.6` (`18.2`) | `4.59` (`77%`) | `413k` (`15`) | `857k` (`11`) |
+| **`300`** | **`1,065k`** | `150.1` | `0.44` | `2.277` | `6.26` | **`807,119`** (`988k`) | **`217.5`** (`233`) | `48.6%` | `3,711` | `1.8` (`17.5`) | `4.45` (`79%`) | `436k` (**`15`**) | `876k` (**`12`**) |
+
+### Evaluación greedy en NES real (`frame_skip=1`, BFS 30 Hz exacto, `final.pt` == `best.pt`)
+
+| Modo | `score` avg (`max`) | `tr` | `pts/L` | `lines` (`max`) | `pcs` | `holes` (`1st@`) | `well` (`R%`) | `1L/2L/3L/4L` | `s@130` (`n`) | `s@230` (`n`) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: | ---: |
+| **`lvl 18` 1-ply** (`10` eps) | **`800,846`** (**`999,999`**) | **`47.4%`** | **`3,675`** | `217.9` (`233`) | `560.2` | `1.6` (`37.1`) | `4.53` (`81%`) | `454/204/95/258` | **`450,853`** (`9/10`) | **`874,026`** (`8/10`) |
+| **`lvl 18` 2-ply** (`k=16, pw=1`, `5` eps) | **`955,003`** (**`999,999`**) | **`57.9%`** | **`4,141`** | **`230.6`** (`231`) | `586.0` | **`1.1`** (**`67.6`**) | **`4.80` (`84%`)** | `221/81/34/167` | **`491,598`** (`5/5`) | **`955,003`** (`5/5`) |
+| **`KS lvl 29` 1-ply** (`10` eps, `0.5` mov/fila) | **`75,673`** (**`352,591`**) | **`58.5%`** | **`5,821`** | `13.0` (`57`) | `61.9` | **`0.8`** (`19.0`) | `4.37` (`75%`) | `32/11/0/19` | — | — |
+
+### Infraestructura refactorizada (`colab_runner/`) y lecturas clave
+1. **Refactorización a paquete `colab_runner/` (`python -m colab_runner`):** eliminados los 3 scripts sueltos (`run_colab.py`, `scripts/colab_alloc.py`, `scripts/colab_remote.py`), reemplazados por `colab_runner/{__init__,__main__,cli,alloc,remote}.py` con soporte completo desacoplado (`--detach`, `--status`, `--logs`, `--attach`) sin scripts bash/python embebidos.
+2. **Test en NES real desactivado por defecto en Colab:** tras medir que el test real consumió **`~1.33 CU` (`29.9m`, >56% de la factura)** mientras el train duró **`22.5m` (`~1.03 CU`)**, se agregó guarda `if args.test_episodes <= 0:` en `train_afterstate_ppo.py` y `_ensure_no_remote_test()` en `colab_runner/cli.py`.
+3. **Maxout alcanzado en `1-ply` y `2-ply` en NES real, con `5/5` (`100%`) llegando a *killscreen*:** en `2-ply` el retorno sin tope promedió **`+980.92`** (`~981k` uncapped), con transición **`492k`**, **`57.9%` TRT** y **`67.6` piezas iniciales sin huecos**. En `KS lvl 29` real (`0.5` mov/fila) metió **`19` Tetrises** (`tr=58.5%`, **`max=352,591`**, `max=57` líneas).
+4. **Curva todavía en subida:** `upd 300` fue el máximo `Sim` (`807,119`, `best.pt == final.pt`), así que aún hay margen claro para seguir mejorando `TRT` (`58% → 70%+`) y supervivencia `KS 29+`.

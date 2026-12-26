@@ -1,8 +1,9 @@
-"""Run existing repository training CLIs on a Google Colab GPU via `colab` CLI."""
+"""CLI orchestrator for running repository trainers on Google Colab GPUs."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import shutil
@@ -18,13 +19,20 @@ from pathlib import Path
 from types import FrameType
 from typing import TextIO
 
-REPO_ROOT = Path(__file__).resolve().parent
+PACKAGE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = PACKAGE_DIR.parent
+ALLOC_SCRIPT = PACKAGE_DIR / "alloc.py"
+REMOTE_HELPER_LOCAL = PACKAGE_DIR / "remote.py"
+REMOTE_HELPER_PATH = "/content/colab_remote.py"
+
 REMOTE_DIR = "/content/tetris"
 REMOTE_RUNS_DIR = f"{REMOTE_DIR}/runs"
 REMOTE_ARCHIVE = "/content/tetris_repo.tar.gz"
+REMOTE_JOB_LOG = f"{REMOTE_RUNS_DIR}/job.log"
+REMOTE_META_FILES = {"job.log", "job.pid", "job.exit", "job.known", "job_spec.json"}
+
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "runs"
 DEFAULT_QUOTA_PROJECT = "gen-lang-client-0881044613"
-COLAB_PUBLIC_API_BASE = "https://colaboratory.googleapis.com/v1beta"
 SUPPORTED_GPUS = ("T4", "L4", "G4", "A100", "H100")
 
 
@@ -72,21 +80,48 @@ class RunResult:
 def _run_local(
     cmd: list[str], *, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
-    """Run a local CLI command, streaming output directly when not captured."""
+    """Run a local CLI command, streaming output directly."""
     return subprocess.run(cmd, check=check, text=True)
 
 
-def _colab_exec(
+def _upload_remote_helper(session: str) -> None:
+    """Upload `colab_runner/remote.py` to `/content/colab_remote.py`."""
+    _run_local(
+        [
+            "colab",
+            "upload",
+            "-s",
+            session,
+            str(REMOTE_HELPER_LOCAL),
+            REMOTE_HELPER_PATH,
+        ]
+    )
+
+
+def _remote_call_snippet(func_name: str, **kwargs: object) -> str:
+    """Build a minimal snippet calling `colab_remote.<func_name>`."""
+    args_json = json.dumps(kwargs)
+    return (
+        "import importlib.util, json\n"
+        f"_s = importlib.util.spec_from_file_location('colab_remote', {REMOTE_HELPER_PATH!r})\n"
+        "_m = importlib.util.module_from_spec(_s)\n"
+        "_s.loader.exec_module(_m)\n"
+        f"_m.{func_name}(**json.loads({args_json!r}))\n"
+    )
+
+
+def _colab_exec_helper(
     session: str,
-    code: str,
+    func_name: str,
     *,
     timeout: int = 600,
     capture: bool = False,
+    **kwargs: object,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute Python code in a running Colab session via `colab exec`."""
-    cmd = ["colab", "exec", "-s", session, "--timeout", str(timeout)]
+    """Invoke a function in `/content/colab_remote.py` via `colab exec`."""
+    code = _remote_call_snippet(func_name, **kwargs)
     return subprocess.run(
-        cmd,
+        ["colab", "exec", "-s", session, "--timeout", str(timeout)],
         input=code,
         text=True,
         capture_output=capture,
@@ -94,8 +129,40 @@ def _colab_exec(
     )
 
 
+def _stream_remote_shell(
+    session: str,
+    bash_cmd: str,
+    timeout: int,
+    *,
+    logger: _RunLogger | None = None,
+) -> None:
+    """Run a bash command remotely via `colab_remote.run_shell`, streaming output."""
+    code = _remote_call_snippet("run_shell", cmd=bash_cmd)
+    cmd = ["colab", "exec", "-s", session, "--timeout", str(timeout)]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write(code)
+    proc.stdin.close()
+    for line in proc.stdout:
+        if logger is not None:
+            logger.write_raw(line)
+        else:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+
+
 def _build_repo_archive(archive_path: Path) -> None:
-    """Create a minimal tarball of repo code and uv lockfile (no runs/.venv/.git)."""
+    """Create a minimal tarball of repo code, lockfile, and Linux wheels."""
     exclude_names = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
 
     def _filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
@@ -107,8 +174,6 @@ def _build_repo_archive(archive_path: Path) -> None:
     with tarfile.open(archive_path, "w:gz") as tar:
         tar.add(REPO_ROOT / "rl", arcname="rl", filter=_filter)
         for py_file in sorted(REPO_ROOT.glob("*.py")):
-            if py_file.name == Path(__file__).name:
-                continue
             tar.add(py_file, arcname=py_file.name)
         for meta_file in ("pyproject.toml", "uv.lock"):
             tar.add(REPO_ROOT / meta_file, arcname=meta_file)
@@ -156,6 +221,21 @@ def _ensure_cuda_device(command: list[str]) -> list[str]:
     return [*command, "--device", "cuda"]
 
 
+def _ensure_no_remote_test(command: list[str]) -> list[str]:
+    """Default `--test-episodes 0` on Colab so GPU VMs skip CPU-bound real NES tests."""
+    if not command:
+        return command
+    script = Path(command[0]).name
+    if script != "train_afterstate_ppo.py":
+        return command
+    if any(
+        tok == "--test-episodes" or tok.startswith("--test-episodes=")
+        for tok in command
+    ):
+        return command
+    return [*command, "--test-episodes", "0"]
+
+
 def _resolve_colab_python() -> Path:
     """Locate the Python interpreter installed alongside the `colab` CLI."""
     colab_bin = shutil.which("colab")
@@ -178,99 +258,22 @@ def _create_session_public_api(
     *,
     timeout_s: int = 180,
 ) -> None:
-    """Allocate a Colab GPU runtime via the Public API and register it locally."""
+    """Allocate a Colab GPU runtime via `colab_runner/alloc.py`."""
     colab_python = _resolve_colab_python()
-    helper_code = f"""
-import json
-import time
-import uuid
-from datetime import datetime, timezone
-
-from colab_cli.common import SessionState, state
-
-session_name = {session!r}
-gpu = {gpu!r}
-quota_project = {quota_project!r}
-base_url = {COLAB_PUBLIC_API_BASE!r}
-timeout_s = {timeout_s!r}
-
-http = state.client.session
-headers = {{"X-Goog-User-Project": quota_project}}
-body = {{
-    "runtimeSpec": {{
-        "variant": "VARIANT_GPU",
-        "accelerator": gpu,
-        "shape": "SHAPE_STANDARD",
-    }}
-}}
-create_resp = http.post(
-    f"{{base_url}}/runtimes",
-    headers=headers,
-    params={{"requestId": str(uuid.uuid4())}},
-    json=body,
-)
-create_resp.raise_for_status()
-op = create_resp.json()
-
-deadline = time.monotonic() + timeout_s
-while not op.get("done", False):
-    if time.monotonic() >= deadline:
-        raise TimeoutError(f"Timed out waiting for runtime operation: {{op.get('name')}}")
-    op_name = op["name"]
-    time.sleep(2.0)
-    poll_resp = http.get(f"{{base_url}}/{{op_name}}", headers=headers)
-    poll_resp.raise_for_status()
-    op = poll_resp.json()
-
-if "error" in op:
-    raise RuntimeError(f"Colab runtime creation failed: {{json.dumps(op['error'])}}")
-
-resp = op.get("response", {{}})
-conn = resp["connectionInfo"]
-token = conn["token"]
-url = conn["url"]
-expire_raw = conn.get("expireTime")
-token_expires_at = (
-    datetime.fromisoformat(expire_raw.replace("Z", "+00:00"))
-    if expire_raw
-    else datetime.now(timezone.utc)
-)
-
-tracked_endpoints = {{s.endpoint for s in state.store.list().values()}}
-endpoint = None
-try:
-    assignments = state.client._list_assignments_tunnel()
-    matching = [
-        a for a in assignments
-        if getattr(a.accelerator, "value", None) == gpu
-    ]
-    untracked = [a for a in matching if a.endpoint not in tracked_endpoints]
-    candidates = untracked or matching
-    if candidates:
-        endpoint = candidates[-1].endpoint
-except Exception as exc:
-    print(f"[colab] Tunnel assignment lookup failed ({{exc}}); falling back to runtime name.")
-    endpoint = None
-
-if not endpoint:
-    endpoint = resp.get("name", "").removeprefix("runtimes/")
-if not endpoint:
-    raise RuntimeError(f"Could not determine tunnel endpoint from response: {{resp}}")
-
-sess = SessionState(
-    name=session_name,
-    token=token,
-    url=url,
-    endpoint=endpoint,
-    token_expires_at=token_expires_at,
-    variant="GPU",
-    accelerator=gpu,
-    machine_shape="STANDARD",
-)
-state.store.add(sess)
-print(f"[colab] Created session '{{session_name}}' (gpu={{gpu}}, endpoint={{endpoint}}).")
-"""
-    _run_local([str(colab_python), "-c", helper_code])
+    _run_local(
+        [
+            str(colab_python),
+            str(ALLOC_SCRIPT),
+            "--session",
+            session,
+            "--gpu",
+            gpu,
+            "--quota-project",
+            quota_project,
+            "--timeout",
+            str(timeout_s),
+        ]
+    )
 
 
 def _session_exists(session: str) -> bool:
@@ -284,7 +287,7 @@ def _session_exists(session: str) -> bool:
     return res.returncode == 0
 
 
-def _list_remote_runs(session: str, _timeout: int = 0) -> set[str]:
+def _list_remote_runs(session: str) -> set[str]:
     """Return the set of filenames currently in `/content/tetris/runs/` via REST."""
     res = subprocess.run(
         ["colab", "ls", "-s", session, REMOTE_RUNS_DIR],
@@ -309,85 +312,13 @@ def _list_remote_runs(session: str, _timeout: int = 0) -> set[str]:
     return names
 
 
-def _stream_remote_shell(
-    session: str,
-    bash_cmd: str,
-    timeout: int,
-    *,
-    logger: _RunLogger | None = None,
-) -> None:
-    """Run a bash command on the Colab VM, streaming output line-by-line."""
-    code = f"""
-import subprocess, sys
-proc = subprocess.Popen(
-    ["bash", "-lc", {bash_cmd!r}],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-    text=True,
-    bufsize=1,
-)
-assert proc.stdout is not None
-for line in proc.stdout:
-    sys.stdout.write(line)
-    sys.stdout.flush()
-rc = proc.wait()
-if rc != 0:
-    raise RuntimeError(f"Remote command failed with exit code {{rc}}")
-"""
-    cmd = ["colab", "exec", "-s", session, "--timeout", str(timeout)]
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-    proc.stdin.write(code)
-    proc.stdin.close()
-    for line in proc.stdout:
-        if logger is not None:
-            logger.write_raw(line)
-        else:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-    rc = proc.wait()
-    if rc != 0:
-        raise subprocess.CalledProcessError(rc, cmd)
-
-
-def _log_remote_snapshot(
-    session: str,
-    timeout: int,
-    logger: _RunLogger,
-) -> None:
-    """Print a compact hardware and software snapshot of the remote Colab VM."""
-    snapshot_cmd = (
-        f"cd {shlex.quote(REMOTE_DIR)} && "
-        "echo '--- REMOTE ENV ---' && "
-        'uv run python -c "import sys, torch; '
-        "gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none'; "
-        "print(f'python={sys.version.split()[0]} torch={torch.__version__} "
-        "cuda={torch.cuda.is_available()} gpu={gpu}')\" && "
-        "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader && "
-        'echo "cpus=$(nproc)" && '
-        "free -h | sed -n '1,2p' && "
-        "df -h /content | tail -n 1 && "
-        "echo '------------------'"
-    )
-    logger.info("Remote environment snapshot:")
-    _stream_remote_shell(session, snapshot_cmd, timeout=timeout, logger=logger)
-
-
 def _download_new_artifacts(
     session: str,
     before: set[str],
     output_dir: Path,
-    timeout: int,
 ) -> list[Path]:
-    """Download newly created `.jsonl` and `.pt` files from remote `runs/`."""
-    after = _list_remote_runs(session, timeout)
+    """Download newly created files from remote `runs/`."""
+    after = _list_remote_runs(session)
     new_files = sorted(after - before)
     output_dir.mkdir(parents=True, exist_ok=True)
     downloaded: list[Path] = []
@@ -421,7 +352,7 @@ def _print_usage() -> None:
 
 
 def _stop_session_safely(session: str, *, retries: int = 3) -> None:
-    """Stop a Colab session with retries and verify it is no longer listed as active."""
+    """Stop a Colab session with retries and verify it is no longer active."""
     for attempt in range(1, retries + 1):
         print(
             f"[colab_run] Stopping session '{session}' (attempt {attempt}/{retries})..."
@@ -441,11 +372,107 @@ def _stop_session_safely(session: str, *, retries: int = 3) -> None:
     _print_usage()
 
 
-def _install_signal_handlers() -> None:
-    """Convert SIGTERM into KeyboardInterrupt so `finally` teardown always runs."""
+def _attach_remote_job(
+    session: str,
+    output_dir: Path,
+    idle_timeout: int,
+    *,
+    keep_session: bool,
+    logger: _RunLogger,
+) -> int:
+    """Reconnect to a detached Colab job, stream logs until exit, download, and stop."""
+    if not _session_exists(session):
+        logger.info(f"Session '{session}' is not active.", stderr=True)
+        return 1
 
-    def _handle_sigterm(signum: int, _frame: FrameType | None) -> None:
-        raise KeyboardInterrupt(f"Received signal {signum}")
+    _upload_remote_helper(session)
+    code = _remote_call_snippet("watch_job")
+    cmd = ["colab", "exec", "-s", session, "--timeout", str(idle_timeout)]
+    known_runs = set(REMOTE_META_FILES)
+    job_rc: int | None = None
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write(code)
+    proc.stdin.close()
+    for line in proc.stdout:
+        if line.startswith("__KNOWN__:"):
+            raw = line.removeprefix("__KNOWN__:").strip()
+            if raw:
+                known_runs.update(name for name in raw.split(",") if name)
+            continue
+        if line.startswith("__JOB_EXIT__:"):
+            job_rc = int(line.removeprefix("__JOB_EXIT__:").strip() or "0")
+            continue
+        logger.write_raw(line)
+    exec_rc = proc.wait()
+    if job_rc is None:
+        logger.info(
+            f"Disconnected while watching '{session}' (rc={exec_rc}). "
+            f"VM left running; re-run `--attach --session {session}` to resume.",
+            stderr=True,
+        )
+        return 1
+
+    t_dl = time.monotonic()
+    downloaded = _download_new_artifacts(session, known_runs, output_dir)
+    if downloaded:
+        logger.info(
+            f"Downloaded {len(downloaded)} artifact(s) to {output_dir} "
+            f"({time.monotonic() - t_dl:.1f}s)."
+        )
+    else:
+        logger.info("No new artifacts found in remote runs/.")
+
+    if keep_session:
+        logger.info(f"Keeping session '{session}' alive (--keep-session).")
+    else:
+        _stop_session_safely(session)
+    return job_rc
+
+
+def _show_remote_status(session: str, idle_timeout: int, *, tail: int = 20) -> int:
+    """Print detached job state, GPU utilization, remote runs/, and log tail."""
+    if not _session_exists(session):
+        print(f"[colab_run] Session '{session}' is not active.", file=sys.stderr)
+        return 1
+    _upload_remote_helper(session)
+    res = _colab_exec_helper(
+        session, "status", timeout=idle_timeout, capture=True, tail=tail
+    )
+    sys.stdout.write(res.stdout)
+    sys.stdout.flush()
+    return 0
+
+
+def _pull_remote_logs(session: str, output_dir: Path, *, tail: int = 0) -> int:
+    """Download remote `job.log` locally without stopping the VM."""
+    if not _session_exists(session):
+        print(f"[colab_run] Session '{session}' is not active.", file=sys.stderr)
+        return 1
+    output_dir.mkdir(parents=True, exist_ok=True)
+    local_log = output_dir / f"{session}-job.log"
+    _run_local(["colab", "download", "-s", session, REMOTE_JOB_LOG, str(local_log)])
+    print(f"[colab_run] Saved remote log -> {local_log}")
+    if tail > 0:
+        lines = local_log.read_text(encoding="utf-8", errors="replace").splitlines()
+        print(f"--- tail -n {min(tail, len(lines))} / {len(lines)} ---")
+        for line in lines[-tail:]:
+            print(line)
+    return 0
+
+
+def _install_signal_handlers() -> None:
+    """Convert SIGTERM into KeyboardInterrupt so `finally` always stops the VM."""
+
+    def _handle_sigterm(_signum: int, _frame: FrameType | None) -> None:
+        raise KeyboardInterrupt("Received SIGTERM")
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
@@ -460,6 +487,38 @@ def _print_summary(results: list[RunResult]) -> None:
         )
 
 
+def _build_setup_cmd(*, no_sync: bool) -> str:
+    """Build the single remote setup command (unpack, sync env, wheels, snapshot)."""
+    parts = [
+        f"mkdir -p {shlex.quote(REMOTE_RUNS_DIR)}",
+        f"tar -xzf {shlex.quote(REMOTE_ARCHIVE)} -C {shlex.quote(REMOTE_DIR)}",
+        f"cd {shlex.quote(REMOTE_DIR)}",
+    ]
+    if not no_sync:
+        parts.append("uv sync --frozen")
+    parts.extend(
+        [
+            (
+                "if ls wheels/*.whl >/dev/null 2>&1; then "
+                "uv pip install --python .venv/bin/python --force-reinstall --no-deps wheels/*.whl; fi"
+            ),
+            "echo '--- REMOTE ENV ---'",
+            (
+                'uv run --no-sync python -c "import sys, torch; '
+                "gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none'; "
+                "print(f'python={sys.version.split()[0]} torch={torch.__version__} "
+                "cuda={torch.cuda.is_available()} gpu={gpu}')\""
+            ),
+            "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader",
+            'echo "cpus=$(nproc)"',
+            "free -h | sed -n '1,2p'",
+            "df -h /content | tail -n 1",
+            "echo '------------------'",
+        ]
+    )
+    return "set -e && " + " && ".join(parts)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -468,13 +527,13 @@ def parse_args() -> argparse.Namespace:
         ),
         epilog=(
             "Examples:\n"
-            "  Single run:\n"
-            "    uv run python run_colab.py --gpu L4 -- "
-            "train_afterstate_ppo.py --level 18 --sim --level-features "
-            "--reward-mode nes_score --critic-mode hl_gauss "
-            "--total-pieces 81920 --eval-every 10 --test-episodes 10\n\n"
-            "  Batch (ablations on one VM, one `uv sync`):\n"
-            "    uv run python run_colab.py --gpu L4 --batch ablations.txt --continue-on-error"
+            "  Single detached run (safe to close laptop):\n"
+            "    uv run python -m colab_runner --gpu L4 --session exp25 --detach -- "
+            "train_afterstate_ppo.py --sim --total-pieces 819200\n\n"
+            "  Check status / pull logs / attach:\n"
+            "    uv run python -m colab_runner --status --session exp25 --tail 25\n"
+            "    uv run python -m colab_runner --logs --session exp25\n"
+            "    uv run python -m colab_runner --attach --session exp25"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -523,6 +582,32 @@ def parse_args() -> argparse.Namespace:
         help="Seconds allowed without output per `colab exec` call (default: 600).",
     )
     parser.add_argument(
+        "--detach",
+        action="store_true",
+        help="Start training detached on the Colab VM and exit without stopping it.",
+    )
+    parser.add_argument(
+        "--attach",
+        action="store_true",
+        help="Reconnect to a detached job, stream its log, download artifacts, and stop the VM.",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Show detached job state, GPU usage, remote runs/, and log tail (leaves VM running).",
+    )
+    parser.add_argument(
+        "--logs",
+        action="store_true",
+        help="Download remote `job.log` to `--output-dir` without stopping the VM.",
+    )
+    parser.add_argument(
+        "--tail",
+        type=int,
+        default=20,
+        help="Number of trailing log lines to print with `--status` or `--logs` (default: 20).",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=DEFAULT_OUTPUT_DIR,
@@ -536,6 +621,15 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.command and args.command[0] == "--":
         args.command = args.command[1:]
+    modes = sum((args.detach, args.attach, args.status, args.logs))
+    if modes > 1:
+        parser.error("Use only one of `--detach`, `--attach`, `--status`, or `--logs`.")
+    if args.attach or args.status or args.logs:
+        if args.batch is not None or args.command:
+            parser.error(
+                "Do not pass `--batch` or a command with `--attach`/`--status`/`--logs`."
+            )
+        return args
     if args.batch is not None and args.command:
         parser.error("Use either `--batch <file>` or a command after `--`, not both.")
     if args.batch is None and not args.command:
@@ -544,13 +638,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def _prepare_runs(raw_commands: list[list[str]]) -> tuple[list[list[str]], list[Path]]:
-    """Validate `--resume` paths locally and default `--device cuda` for every command."""
+    """Validate `--resume` paths and default `--device cuda` + `--test-episodes 0`."""
     prepared: list[list[str]] = []
     resume_files: list[Path] = []
     seen_resumes: set[Path] = set()
     for cmd in raw_commands:
         updated, local_resume = _extract_resume_path(cmd)
-        prepared.append(_ensure_cuda_device(updated))
+        updated = _ensure_cuda_device(updated)
+        updated = _ensure_no_remote_test(updated)
+        prepared.append(updated)
         if local_resume is not None and local_resume not in seen_resumes:
             seen_resumes.add(local_resume)
             resume_files.append(local_resume)
@@ -560,19 +656,38 @@ def _prepare_runs(raw_commands: list[list[str]]) -> tuple[list[list[str]], list[
 def main() -> int:
     _install_signal_handlers()
     args = parse_args()
-    raw_commands = (
-        _load_batch_commands(args.batch) if args.batch is not None else [args.command]
-    )
-    prepared_cmds, resume_files = _prepare_runs(raw_commands)
+
+    if args.status:
+        return _show_remote_status(args.session, args.idle_timeout, tail=args.tail)
+    if args.logs:
+        return _pull_remote_logs(args.session, args.output_dir, tail=args.tail)
 
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     log_path = args.output_dir / f"colab-{args.session}-{stamp}.log"
     logger = _RunLogger(log_path)
     logger.info(f"Console log: {log_path}")
 
+    if args.attach:
+        try:
+            return _attach_remote_job(
+                args.session,
+                args.output_dir,
+                args.idle_timeout,
+                keep_session=args.keep_session,
+                logger=logger,
+            )
+        finally:
+            logger.close()
+
+    raw_commands = (
+        _load_batch_commands(args.batch) if args.batch is not None else [args.command]
+    )
+    prepared_cmds, resume_files = _prepare_runs(raw_commands)
+
     results: list[RunResult] = []
     had_error = False
     session_active = False
+    detached_started = False
 
     try:
         t_phase = time.monotonic()
@@ -601,38 +716,18 @@ def main() -> int:
             _run_local(
                 ["colab", "upload", "-s", args.session, str(archive), REMOTE_ARCHIVE]
             )
-        logger.info(f"Repo uploaded ({time.monotonic() - t_phase:.1f}s).")
-
-        snapshot_parts = [
-            "echo '--- REMOTE ENV ---'",
-            (
-                'uv run --no-sync python -c "import sys, torch; '
-                "gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none'; "
-                "print(f'python={sys.version.split()[0]} torch={torch.__version__} "
-                "cuda={torch.cuda.is_available()} gpu={gpu}')\""
-            ),
-            "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader",
-            'echo "cpus=$(nproc)"',
-            "free -h | sed -n '1,2p'",
-            "df -h /content | tail -n 1",
-            "echo '------------------'",
-        ]
-        setup_parts = [
-            f"mkdir -p {shlex.quote(REMOTE_RUNS_DIR)}",
-            f"tar -xzf {shlex.quote(REMOTE_ARCHIVE)} -C {shlex.quote(REMOTE_DIR)}",
-            f"cd {shlex.quote(REMOTE_DIR)}",
-        ]
-        if not args.no_sync:
-            setup_parts.append("uv sync --frozen")
-        setup_parts.append(
-            "if ls wheels/*.whl >/dev/null 2>&1; then uv pip install --python .venv/bin/python --force-reinstall --no-deps wheels/*.whl; fi"
+        _upload_remote_helper(args.session)
+        logger.info(
+            f"Repo and remote helper uploaded ({time.monotonic() - t_phase:.1f}s)."
         )
-        setup_parts.extend(snapshot_parts)
-        setup_cmd = "set -e && " + " && ".join(setup_parts)
+
         t_phase = time.monotonic()
         logger.info("Unpacking repo, syncing environment, and capturing snapshot...")
         _stream_remote_shell(
-            args.session, setup_cmd, timeout=args.idle_timeout, logger=logger
+            args.session,
+            _build_setup_cmd(no_sync=args.no_sync),
+            timeout=args.idle_timeout,
+            logger=logger,
         )
         logger.info(f"Environment ready ({time.monotonic() - t_phase:.1f}s).")
 
@@ -657,8 +752,29 @@ def main() -> int:
                 f"Resume checkpoint uploaded ({time.monotonic() - t_phase:.1f}s)."
             )
 
-        known_runs = _list_remote_runs(args.session, args.idle_timeout)
+        known_runs = _list_remote_runs(args.session)
         total = len(prepared_cmds)
+
+        if args.detach:
+            logger.info(f"Launching {total} command(s) detached on '{args.session}'...")
+            res = _colab_exec_helper(
+                args.session,
+                "start_job",
+                timeout=args.idle_timeout,
+                capture=True,
+                commands=prepared_cmds,
+                continue_on_error=args.continue_on_error,
+                known_files=sorted(known_runs),
+            )
+            logger.write_raw(res.stdout)
+            detached_started = True
+            logger.info(
+                "Detached job is running. Safe to close your laptop.\n"
+                f"  Status: uv run python -m colab_runner --status --session {args.session}\n"
+                f"  Logs:   uv run python -m colab_runner --logs --session {args.session}\n"
+                f"  Attach: uv run python -m colab_runner --attach --session {args.session}"
+            )
+            return 0
 
         for idx, cmd in enumerate(prepared_cmds, start=1):
             if idx == 1:
@@ -685,10 +801,7 @@ def main() -> int:
 
             t_dl = time.monotonic()
             downloaded = _download_new_artifacts(
-                args.session,
-                known_runs,
-                args.output_dir,
-                args.idle_timeout,
+                args.session, known_runs, args.output_dir
             )
             known_runs.update(path.name for path in downloaded)
             if downloaded:
@@ -706,12 +819,10 @@ def main() -> int:
         _print_summary(results)
         return 1 if had_error else 0
     finally:
-        if args.keep_session:
+        if detached_started:
+            logger.info(f"Keeping session '{args.session}' alive for detached job.")
+        elif args.keep_session:
             logger.info(f"Keeping session '{args.session}' alive (--keep-session).")
         elif session_active:
             _stop_session_safely(args.session)
         logger.close()
-
-
-if __name__ == "__main__":
-    sys.exit(main())

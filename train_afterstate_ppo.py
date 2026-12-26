@@ -1322,6 +1322,10 @@ def main() -> None:
             f"log={train_log}"
         )
 
+        if args.test_episodes <= 0:
+            print("skipping real NES test (--test-episodes 0)")
+            return
+
         print("testing (greedy on real NES)")
         t_test_start = time.perf_counter()
         test_seed = args.seed + 1000

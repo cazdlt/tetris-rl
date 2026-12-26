@@ -34,7 +34,7 @@ De `0` líneas en control puro frame-a-frame a **`398` líneas (`lvl 18`, 2-ply)
 ├── train_ppo.py               # CLI para PPOAgent vectorizado (píxeles)
 ├── train_afterstate.py        # CLI para AfterstateAgent (Q-learning de afterstates)
 ├── train_afterstate_ppo.py    # CLI para AfterstatePPOAgent (actor-crítico sobre afterstates)
-├── run_colab.py               # Wrapper remoto para correr CLIs / batches en GPU de Google Colab
+├── colab_runner/              # Módulo CLI (`python -m colab_runner`) para correr en GPU de Google Colab
 ├── rl/
 │   ├── experiment.py          # Runner de experimentos y guardado en runs/*.jsonl
 │   ├── environments/
@@ -87,17 +87,22 @@ uv run python train_dqn.py --arch dueling --reward-mode survival_v3 --num-envs 1
 
 ### Ejecución remota en Google Colab (GPU L4)
 
-Requiere [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) autenticado (`uv tool install google-colab-cli`). `run_colab.py` reutiliza los mismos CLIs, sincroniza con `uv sync --frozen`, descarga los nuevos `*.jsonl` y `*.pt` a `./runs/` y apaga la VM al finalizar:
+Requiere [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli) autenticado (`uv tool install google-colab-cli`). `python -m colab_runner` reutiliza los mismos CLIs, sincroniza con `uv sync --frozen`, soporta ejecución desacoplada (`--detach`/`--status`/`--logs`/`--attach`), descarga los nuevos `*.jsonl` y `*.pt` a `./runs/` y apaga la VM al finalizar:
 
 ```bash
-# Corrida única (sube automáticamente --resume si se indica)
-uv run python run_colab.py --gpu L4 -- \
+# Corrida desacoplada (seguro cerrar la laptop; sube --resume si se indica)
+uv run python -m colab_runner --gpu L4 --session exp25 --detach -- \
   train_afterstate_ppo.py --sim --level 18 --level-features \
   --reward-mode nes_score --critic-mode hl_gauss \
-  --total-pieces 81920 --eval-every 10 --test-episodes 10
+  --total-pieces 819200 --eval-every 25 --test-episodes 10
+
+# Seguimiento y recolección
+uv run python -m colab_runner --status --session exp25 --tail 25
+uv run python -m colab_runner --logs --session exp25
+uv run python -m colab_runner --attach --session exp25
 
 # Ablaciones en una sola VM (un comando por línea, comentarios con #)
-uv run python run_colab.py --gpu L4 --batch ablations.txt --continue-on-error
+uv run python -m colab_runner --gpu L4 --batch ablations.txt --continue-on-error
 ```
 
 Los logs (`*.jsonl`) y checkpoints (`*.pt`) se guardan en `runs/` (ignorado en `.gitignore`).
